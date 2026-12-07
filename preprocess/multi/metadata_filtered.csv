@@ -23,6 +23,7 @@ id,session,Gender,Spectacles,Facial_Hair,Pose,Quality,Occlusion,Emotion
 1001,2009-07-28_15-20-10,male,no,none,1,ok,,emoOther
 1001,2009-07-31_15-09-14,male,no,none,1,ok,,blankstare
 1001,2009-08-06_11-35-21,male,no,none,1,ok,,blankstare
+1001,2009-08-13_12-43-23,male,no,none,2,ok,,blankstare
 1001,2009-08-19_09-01-09,male,no,none,1,ok,,emoOther
 1001,2009-09-18_17-46-51,male,no,none,1,ok,,emoOther
 1001,2009-10-05_09-19-46,male,no,none,1,ok,,emoOther
@@ -347,7 +348,6 @@ id,session,Gender,Spectacles,Facial_Hair,Pose,Quality,Occlusion,Emotion
 1009,2009-07-07_14-29-51,male,yes,none,1,ok,,blankstare
 1009,2009-07-08_14-19-18,male,yes,none,1,ok,,blankstare
 1009,2009-07-09_09-26-58,male,yes,none,1,ok,,blankstare
-1009,2009-07-09_12-27-07,male,yes,none,1,ok,-other,blankstare
 1009,2009-07-10_13-20-55,male,no,none,1,ok,,emoOther
 1009,2009-07-13_12-39-01,male,yes,none,1,ok,,blankstare
 1009,2009-07-15_12-50-56,male,yes,none,2,ok,,emoOther
@@ -358,7 +358,6 @@ id,session,Gender,Spectacles,Facial_Hair,Pose,Quality,Occlusion,Emotion
 1009,2009-09-11_10-59-32,male,yes,none,1,ok,,blankstare
 1009,2009-09-23_08-34-34,male,yes,none,1,ok,,blankstare
 1009,2009-09-30_08-30-21,male,yes,none,1,ok,,blankstare
-1009,2009-10-08_14-46-23,male,yes,none,1,ok,,blankstare
 1009,2009-10-23_09-07-09,male,yes,none,1,ok,,blankstare
 1010,2009-07-08_20-24-55,male,no,none,1,ok,,blankstare
 1010,2009-07-08_21-52-45,male,no,none,1,ok,,emoOther
@@ -800,7 +799,6 @@ id,session,Gender,Spectacles,Facial_Hair,Pose,Quality,Occlusion,Emotion
 1026,2008-05-30_11-00-59,male,no,none,1,ok,,emoOther
 1026,2008-05-30_15-02-03,male,no,none,2,ok,,emoOther
 1026,2009-06-29_13-55-44,male,no,stubble,2,ok,,blankstare
-1026,2009-06-29_13-57-39,male,no,stubble,2,dark,,blankstare
 1026,2009-06-29_13-58-45,male,no,stubble,2,ok,,blankstare
 1026,2009-06-30_08-25-22,male,no,none,1,blur,,blankstare
 1027,2008-02-21_11-58-26,male,no,none,2,ok,,blankstare
@@ -2144,7 +2142,6 @@ id,session,Gender,Spectacles,Facial_Hair,Pose,Quality,Occlusion,Emotion
 1202,2007-12-04_15-56-52,female,yes,none,1,ok,,positive
 1203,2007-12-05_15-02-21,male,no,none,1,ok,,blankstare
 1204,2009-03-14_15-36-52,male,no,none,1,ok,,blankstare
-1205,2008-12-16_14-30-03,female,no,none,1,ok,,positive
 1206,2009-02-17_14-02-00,male,yes,none,1,ok,,blankstare
 1207,2009-02-17_14-06-40,male,no,none,1,ok,,blankstare
 1208,2007-12-04_12-04-55,male,no,none,1,ok,,blankstare
@@ -2152,7 +2149,6 @@ id,session,Gender,Spectacles,Facial_Hair,Pose,Quality,Occlusion,Emotion
 1208,2007-12-04_15-43-55,male,no,none,1,ok,,emoOther
 1208,2007-12-04_15-44-41,male,no,none,1,ok,,positive
 1208,2007-12-05_10-39-19,male,no,none,1,ok,,blankstare
-1208,2007-12-05_12-16-31,male,no,none,1,ok,-hand,blankstare
 1208,2007-12-06_13-37-37,male,no,none,1,ok,,positive
 1208,2007-12-06_15-10-23,male,no,none,1,ok,,emoOther
 1208,2007-12-07_12-26-17,male,no,none,1,ok,,emoOther
@@ -2935,7 +2931,6 @@ id,session,Gender,Spectacles,Facial_Hair,Pose,Quality,Occlusion,Emotion
 2183,2007-12-04_14-35-32,female,no,none,1,ok,,positive
 2184,2007-12-04_12-12-00,male,no,both,2,ok,,blankstare
 2184,2007-12-04_12-12-42,male,no,both,1,ok,,blankstare
-2184,2007-12-04_12-16-45,male,no,both,2,ok,,positive
 2184,2007-12-04_12-18-45,male,no,both,1,ok,-hand,blankstare
 2184,2007-12-04_12-49-15,male,no,both,1,ok,,blankstare
 2185,2007-12-04_12-10-00,male,no,none,1,ok,,positive

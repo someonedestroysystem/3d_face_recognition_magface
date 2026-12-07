@@ -4,7 +4,8 @@ from torch.utils.data import DataLoader
 from torch.optim import Optimizer
 from torch.utils.tensorboard import SummaryWriter
 
-from ..utils.roc_auc import compute_auc
+from ..metrics.roc_auc import compute_auc, gather_data, compute_auc_from_data
+from ..metrics.centroid_metrics import compute_centroid_metrics
 from ..utils.metrics import ConcatProgressMeter
 from ..utils.MultiMetricEarlyStopping import MultiMetricEarlyStopping
 from ..utils.ModelCheckPoint import ModelCheckpoint
@@ -60,7 +61,8 @@ def fit(
         train_id_cosine_auc = train_auc['id_cosine']
         train_id_euclidean_auc = train_auc['id_euclidean']
         
-        test_auc = compute_auc(test_dataloader, model, device)
+        test_data = gather_data(test_dataloader, model, device)
+        test_auc = compute_auc_from_data(test_data)
         test_gender_auc = test_auc['gender']
         test_spectacles_auc = test_auc['spectacles']
         test_facial_hair_auc = test_auc['facial_hair']
@@ -68,6 +70,9 @@ def fit(
         test_emotion_auc = test_auc['emotion']
         test_id_cosine_auc = test_auc['id_cosine']
         test_id_euclidean_auc = test_auc['id_euclidean']
+        test_centroid = compute_centroid_metrics(test_data)
+        test_centroid_margin = test_centroid['centroid_margin']
+        test_centroid_j = test_centroid['centroid_j']
         
         # Log các giá trị vào TensorBoard
         writer.add_scalar('Loss/train', train_loss, epoch+1)
@@ -108,6 +113,9 @@ def fit(
         writer.add_scalars(main_tag='AUC/emotion', tag_scalar_dict={
             'train': train_emotion_auc, 'test': test_emotion_auc}, global_step=epoch+1)
         
+        writer.add_scalar('Centroid/test_margin', test_centroid_margin, global_step=epoch+1)
+        writer.add_scalar('Centroid/test_j', test_centroid_j, global_step=epoch+1)
+        
         train_metrics = {
             "loss": train_loss,
             "loss_id": train_loss_id,
@@ -138,19 +146,33 @@ def fit(
             "auc_emotion": test_emotion_auc,
             "auc_id_cosine": test_id_cosine_auc,
             "auc_id_euclidean": test_id_euclidean_auc,
+            "centroid_margin": test_centroid_margin,
+            "centroid_j": test_centroid_j,
         }
 
 
         process = ConcatProgressMeter(
             train_metrics=train_metrics,
-            test_metrics=test_metrics,
+            val_metrics=test_metrics,
             prefix=f"Epoch {epoch + 1}:"
         )
 
         process.display()
 
         model_checkpoint(model, optimizer, epoch + 1)
-        early_stopping([test_id_cosine_auc, test_id_euclidean_auc], model, epoch + 1)
+        es_metric_map = {
+            'cosine_auc': test_id_cosine_auc,
+            'euclidean_auc': test_id_euclidean_auc,
+            'centroid_margin': test_centroid_margin,
+            'centroid_j': test_centroid_j,
+            'auc_gender': test_gender_auc,
+            'auc_spectacles': test_spectacles_auc,
+            'auc_facial_hair': test_facial_hair_auc,
+            'auc_pose': test_pose_auc,
+            'auc_emotion': test_emotion_auc,
+        }
+        es_values = [es_metric_map[k] for k in early_stopping.monitor_keys]
+        early_stopping(es_values, model, epoch + 1)
         
         if early_stopping.early_stop:
             break

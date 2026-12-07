@@ -7,26 +7,60 @@ from typing import Tuple
 import random
 import pandas as pd
 import numpy as np
-
-os.environ["OPENCV_IO_ENABLE_OPENEXR"]="1"
+import OpenEXR
+import Imath
 
 # Đặt seed toàn cục
 seed = 42
 torch.manual_seed(seed)
 random.seed(seed)
 
+class LoadImage:
+    @staticmethod
+    def load_exr(filepath):
+        exr_file = OpenEXR.InputFile(str(filepath))
+        header = exr_file.header()
+        dw = header["dataWindow"]
+        width = dw.max.x - dw.min.x + 1
+        height = dw.max.y - dw.min.y + 1
+        channel_names = list(header["channels"].keys())
+        pixel_type = Imath.PixelType(Imath.PixelType.FLOAT)
+
+        if len(channel_names) == 1:
+            data = exr_file.channel(channel_names[0], pixel_type)
+            return np.frombuffer(data, dtype=np.float32).reshape(height, width)
+
+        channels = []
+        for name in ["R", "G", "B"]:
+            if name in channel_names:
+                data = exr_file.channel(name, pixel_type)
+                channels.append(np.frombuffer(data, dtype=np.float32).reshape(height, width))
+        return np.stack(channels, axis=-1)
+
+    @staticmethod
+    def load_exr_rgb(filepath):
+        image = LoadImage.load_exr(filepath)
+        if image.ndim == 2:  # EXR Y channel: expand gray into 3 identical RGB channels
+            image = np.repeat(image[:, :, None], 3, axis=-1)
+        elif image.ndim != 3 or image.shape[2] != 3:
+            raise ValueError(f"EXR shape không hỗ trợ: {image.shape}, path={filepath}")
+        return image  # Already float32 and RGB (R, G, B); do not BGR2RGB or scale again
+
+
 class CustomPhotometricDataset(Dataset):
     
-    def __init__(self, dataset_dir: str, transform, type: str = 'normalmap', train: bool = True):
+    def __init__(self, dataset_dir: str, split: str, transform, data_type: str = 'normalmap', train: bool = True):
         '''
-            type = ['normalmap', 'depthmap', 'albedo']
+            split = ['train', 'val', 'train_minh', 'val_minh']
+            data_type = ['normalmap', 'depthmap', 'albedo']
         '''
         self.dataset_dir = Path(dataset_dir)
         self.transform = transform
-        self.type = type.lower()
+        self.data_type = data_type.lower()
         
         # 1. Xác định file CSV dựa vào tham số train
-        split = 'train' if train else 'val' # Hoặc 'test' tùy ý bạn
+        if split not in ['train', 'val', 'train_minh', 'val_minh']:
+            raise ValueError(f"split phải là train/val/train_minh/val_minh, nhận được: {split}")
         self.metadata_path = self.dataset_dir / f"{split}_set.csv"
         
         if not self.metadata_path.exists():
@@ -37,15 +71,15 @@ class CustomPhotometricDataset(Dataset):
         
         # 2. Ánh xạ type sang tên file ảnh mới
         filename_mapping = {
-            'normalmap': 'normalmap_crop.png',
-            'depthmap': 'depthmap_crop.png',
-            'albedo': 'albedo_crop.png'
+            'normalmap': 'normalmap_crop.exr',
+            'depthmap': 'depthmap_crop.exr',
+            'albedo': 'albedo_crop.exr'
         }
         
-        if self.type not in filename_mapping:
-            raise ValueError(f"Sai trường type: {type}")
+        if self.data_type not in filename_mapping:
+            raise ValueError(f"Sai trường type: {data_type}")
             
-        target_filename = filename_mapping[self.type]
+        target_filename = filename_mapping[self.data_type]
         
         # 3. Tạo danh sách self.paths từ file CSV
         # Cấu trúc: dataset_dir / id / session / filename
@@ -66,10 +100,7 @@ class CustomPhotometricDataset(Dataset):
     def __getitem__(self, index:int) -> Tuple[torch.Tensor, int]:
         image_path = self.paths[index]
 
-        numpy_image = self.__load_numpy_image(image_path)
-        # === 1. CHUẨN HÓA VỀ [0, 1] VÀ ĐỔI SANG FLOAT32 ===
-        # Vì ảnh đang ở uint8 (0-255), chia 255.0 để đưa về [0.0, 1.0]
-        numpy_image = numpy_image.astype(np.float32) / 255.0
+        numpy_image = LoadImage.load_exr_rgb(image_path)
         
         gender, spectacles, facial_hair, pose, emotion = self.__extract_csv(index)
         label = image_path.parent.parent.name
@@ -83,23 +114,6 @@ class CustomPhotometricDataset(Dataset):
         y = torch.tensor([label_index, gender, spectacles, facial_hair, pose, emotion], dtype=torch.int)
         return X, y
         
-    def __load_numpy_image(self, image_path:str):
-        image = cv2.imread(image_path, cv2.IMREAD_UNCHANGED)
-        
-        if image is None:
-            raise ValueError(f"Không thể đọc ảnh tại đường dẫn: {image_path}")
-            
-        # Xử lý kênh màu theo từng type
-        if self.type in ['albedo', 'depthmap']:
-            if len(image.shape) == 3 and image.shape[2] == 3:
-                image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-            # Chuyển grayscale sang 3 kênh (RGB) nếu mô hình yêu cầu đầu vào 3 kênh
-            image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
-        else:
-            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        
-        return image
-
     def __extract_csv(self, index: int):
         row = self.df.iloc[index]
         return row["Gender"], row["Spectacles"], row["Facial_Hair"], row["Pose"], row["Emotion"]
@@ -121,15 +135,12 @@ class CustomPhotometricDataset(Dataset):
 
 class ConcatCustomPhotometricDatasetV3(Dataset):
     
-    def __init__(self, dataset_dir:str, transform, train = True):
+    def __init__(self, dataset_dir:str, split:str, transform):
         self.dataset_dir = Path(dataset_dir)
         
-        split = 'train' if train else 'val'
-        
+        if split not in ['train', 'val', 'train_minh', 'val_minh']:
+            raise ValueError(f"split phải là train/val/train_minh/val_minh, nhận được: {split}")
         self.metadata_path = self.dataset_dir / f"{split}_set.csv"
-                
-        if not self.metadata_path.exists():
-            raise FileNotFoundError(f"Không tìm thấy file metadata tại: {self.metadata_path}")
         
         # Đọc file CSV MỘT LẦN DUY NHẤT và lưu vào self.df
         self.df = pd.read_csv(self.metadata_path)
@@ -138,9 +149,9 @@ class ConcatCustomPhotometricDatasetV3(Dataset):
         
         # 2. Ánh xạ type sang tên file ảnh mới
         filename_mapping = {
-            'albedo': 'albedo_crop.png',
-            'normalmap': 'normalmap_crop.png',
-            'depthmap': 'depthmap_crop.png',
+            'albedo': 'albedo_crop.exr',
+            'normalmap': 'normalmap_crop.exr',
+            'depthmap': 'depthmap_crop.exr',
         }
         
         target_filename_1 = filename_mapping['albedo']
@@ -187,15 +198,9 @@ class ConcatCustomPhotometricDatasetV3(Dataset):
     
     def __getitem__(self, index:int) -> Tuple[torch.Tensor, int]:
         albedo_path, normal_path, depth_path, label_index = self.data[index]
-        numpy_normal = self.__load_numpy_image(normal_path)
-        numpy_albedo = self.__load_numpy_image(albedo_path)
-        numpy_depth = self.__load_numpy_image(depth_path)
-        
-        # === 1. CHUẨN HÓA VỀ [0, 1] VÀ ĐỔI SANG FLOAT32 ===
-        # Vì ảnh đang ở uint8 (0-255), chia 255.0 để đưa về [0.0, 1.0]
-        numpy_normal = numpy_normal.astype(np.float32) / 255.0
-        numpy_albedo = numpy_albedo.astype(np.float32) / 255.0
-        numpy_depth = numpy_depth.astype(np.float32) / 255.0
+        numpy_normal = LoadImage.load_exr_rgb(normal_path)
+        numpy_albedo = LoadImage.load_exr_rgb(albedo_path)
+        numpy_depth = LoadImage.load_exr_rgb(depth_path)
         
         row = self.df.iloc[index]
         
@@ -220,34 +225,18 @@ class ConcatCustomPhotometricDatasetV3(Dataset):
         y = torch.tensor([label_index, gender, spectacles, facial_hair, pose, emotion], dtype=torch.int)
         return X, y, index
         
-    def __load_numpy_image(self, image_path):
-        image = cv2.imread(image_path, cv2.IMREAD_UNCHANGED)
-        
-        if image is None:
-            raise ValueError(f"Failed to load image at {image_path}")
-        elif len(image.shape) == 2:
-            image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
-        elif len(image.shape) == 3:
-            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        else:
-            raise ValueError(
-                f"Unsupported image shape: {image.shape}, "
-                f"path={image_path}"
-            )
-        
-        return image
-
 
 class ConcatCustomPhotometricDatasetV2(Dataset):
     
-    def __init__(self, dataset_dir:str, type_1:str, type_2:str, transform, train = True):
+    def __init__(self, dataset_dir:str, split:str, data_type_1:str, data_type_2:str, transform):
         self.dataset_dir = Path(dataset_dir)
         self.transform = transform
-        self.type_1 = type_1.lower()
-        self.type_2 = type_2.lower()
+        self.data_type_1 = data_type_1.lower()
+        self.data_type_2 = data_type_2.lower()
         
         # 1. Xác định file CSV dựa vào tham số train
-        split = 'train' if train else 'val' # Hoặc 'test' tùy ý bạn
+        if split not in ['train', 'val', 'train_minh', 'val_minh']:
+            raise ValueError(f"split phải là train/val/train_minh/val_minh, nhận được: {split}")
         self.metadata_path = self.dataset_dir / f"{split}_set.csv"
         
         if not self.metadata_path.exists():
@@ -258,19 +247,19 @@ class ConcatCustomPhotometricDatasetV2(Dataset):
         
         # 2. Ánh xạ type sang tên file ảnh mới
         filename_mapping = {
-            'normalmap': 'normalmap_crop.png',
-            'depthmap': 'depthmap_crop.png',
-            'albedo': 'albedo_crop.png'
+            'normalmap': 'normalmap_crop.exr',
+            'depthmap': 'depthmap_crop.exr',
+            'albedo': 'albedo_crop.exr'
         }
         
-        if self.type_1 not in filename_mapping:
-            raise ValueError(f"Sai type_1: {type_1}")
+        if self.data_type_1 not in filename_mapping:
+            raise ValueError(f"Sai type_1: {data_type_1}")
 
-        if self.type_2 not in filename_mapping:
-            raise ValueError(f"Sai type_2: {type_2}")
+        if self.data_type_2 not in filename_mapping:
+            raise ValueError(f"Sai type_2: {data_type_2}")
             
-        target_filename_1 = filename_mapping[self.type_1]
-        target_filename_2 = filename_mapping[self.type_2]
+        target_filename_1 = filename_mapping[self.data_type_1]
+        target_filename_2 = filename_mapping[self.data_type_2]
         
         # 3. Lấy danh sách classes từ cột 'id' trong CSV
         self.classes = sorted(self.df['id'].astype(str).unique().tolist())
@@ -311,13 +300,8 @@ class ConcatCustomPhotometricDatasetV2(Dataset):
     
     def __getitem__(self, index:int) -> Tuple[torch.Tensor, int]:
         type1_path, type2_path, label_index = self.data[index]
-        numpy_type1 = self.__load_numpy_image(type1_path)
-        numpy_type2 = self.__load_numpy_image(type2_path)
-        
-        # === 1. CHUẨN HÓA VỀ [0, 1] VÀ ĐỔI SANG FLOAT32 ===
-        # Vì ảnh đang ở uint8 (0-255), chia 255.0 để đưa về [0.0, 1.0]
-        numpy_type1 = numpy_type1.astype(np.float32) / 255.0
-        numpy_type2 = numpy_type2.astype(np.float32) / 255.0
+        numpy_type1 = LoadImage.load_exr_rgb(type1_path)
+        numpy_type2 = LoadImage.load_exr_rgb(type2_path)
         
         row = self.df.iloc[index]
 
@@ -340,23 +324,6 @@ class ConcatCustomPhotometricDatasetV2(Dataset):
         y = torch.tensor([label_index, gender, spectacles, facial_hair, pose, emotion], dtype=torch.int)
         return X, y
         
-    def __load_numpy_image(self, image_path):
-        image = cv2.imread(image_path, cv2.IMREAD_UNCHANGED)
-        
-        if image is None:
-            raise ValueError(f"Failed to load image at {image_path}")
-        elif len(image.shape) == 2:
-            image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
-        elif len(image.shape) == 3:
-            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        else:
-            raise ValueError(
-                f"Unsupported image shape: {image.shape}, "
-                f"path={image_path}"
-            )
-        
-        return image
-
 
 class UniqueIdBatchSampler(Sampler):
     def __init__(self, labels, batch_size):
@@ -374,16 +341,23 @@ class UniqueIdBatchSampler(Sampler):
     def __len__(self): return len(self.labels) // self.batch_size
 
 
-def create_multitask_dataloader(config, train_transform, test_transform) -> Tuple[DataLoader, DataLoader]:
+def create_multitask_dataloader(config, train_transform, val_transform, is_minh_dataset=False) -> Tuple[DataLoader, DataLoader]:
     
-    train_data = CustomPhotometricDataset(config['dataset_dir'], train_transform, config['type'])
-    test_data = CustomPhotometricDataset(config['dataset_dir'], test_transform, config['type'], train=False)
+    if is_minh_dataset:
+        split_train = 'train_minh'
+        split_val = 'val_minh'
+    else:
+        split_train = 'train'
+        split_val = 'val'
+        
+    train_data = CustomPhotometricDataset(config['dataset_dir'], split_train, train_transform, config['type'])
+    val_data = CustomPhotometricDataset(config['dataset_dir'], split_val, val_transform, config['type'])
 
     use_sampler = config.get('use_sampler', False)
     
     if use_sampler:
         print(f">>> SingleLoader: MODE = PK SAMPLER")
-        df = pd.read_csv(os.path.join(config['dataset_dir'], 'train_set.csv'))
+        df = pd.read_csv(os.path.join(config['dataset_dir'], f'{split_train}_set.csv'))
         unique_ids = sorted(df['id'].unique())
         id_to_label = {id_val: i for i, id_val in enumerate(unique_ids)}
         labels_list = [id_to_label[row['id']] for _, row in df.iterrows()]
@@ -400,25 +374,32 @@ def create_multitask_dataloader(config, train_transform, test_transform) -> Tupl
             num_workers=config['num_workers'],
         )
     
-    test_dataloader = DataLoader(
-        test_data,
+    val_dataloader = DataLoader(
+        val_data,
         batch_size=64,
         shuffle=False,
         num_workers=config['num_workers'],
     )
     
-    return train_dataloader, test_dataloader, train_data.weightclass
+    return train_dataloader, val_dataloader, train_data.weightclass
 
 
-def create_concatv2_multitask_dataloader(config, train_transform, test_transform) ->Tuple[DataLoader, DataLoader]:
-    train_data = ConcatCustomPhotometricDatasetV2(config['dataset_dir'], config['type_1'], config['type_2'], train_transform)
-    test_data = ConcatCustomPhotometricDatasetV2(config['dataset_dir'], config['type_1'], config['type_2'], test_transform, train=False)
+def create_concatv2_multitask_dataloader(config, train_transform, val_transform, is_minh_dataset=False) ->Tuple[DataLoader, DataLoader]:
+    if is_minh_dataset:
+        split_train = 'train_minh'
+        split_val = 'val_minh'
+    else:
+        split_train = 'train'
+        split_val = 'val'
+            
+    train_data = ConcatCustomPhotometricDatasetV2(config['dataset_dir'], split_train, config['type_1'], config['type_2'], train_transform)
+    test_data = ConcatCustomPhotometricDatasetV2(config['dataset_dir'], split_val, config['type_1'], config['type_2'], val_transform, train=False)
     
     use_sampler = config.get('use_sampler', False)
         
     if use_sampler:
         print(f">>> SingleLoader: MODE = PK SAMPLER")
-        df = pd.read_csv(os.path.join(config['dataset_dir'], 'train_set.csv'))
+        df = pd.read_csv(os.path.join(config['dataset_dir'], f'{split_train}_set.csv'))
         unique_ids = sorted(df['id'].unique())
         id_to_label = {id_val: i for i, id_val in enumerate(unique_ids)}
         labels_list = [id_to_label[row['id']] for _, row in df.iterrows()]
@@ -435,24 +416,31 @@ def create_concatv2_multitask_dataloader(config, train_transform, test_transform
             num_workers=config['num_workers'],
         )
         
-    test_dataloader = DataLoader(
+    val_dataloader = DataLoader(
         test_data,
         batch_size=config['batch_size'],
         shuffle=False,
         num_workers=config['num_workers'],
     )
-    return train_dataloader, test_dataloader
+    return train_dataloader, val_dataloader
 
 
-def create_concatv3_multitask_dataloader(config, train_transform, test_transform) ->Tuple[DataLoader, DataLoader]:
-    train_data = ConcatCustomPhotometricDatasetV3(config['dataset_dir'], train_transform)
-    test_data = ConcatCustomPhotometricDatasetV3(config['dataset_dir'], test_transform, train=False)
-    
+def create_concatv3_multitask_dataloader(config, train_transform, val_transform, is_minh_dataset=False) ->Tuple[DataLoader, DataLoader]:
+    if is_minh_dataset:
+        split_train = 'train_minh'
+        split_val = 'val_minh'
+    else:
+        split_train = 'train'
+        split_val = 'val'
+
+    train_data = ConcatCustomPhotometricDatasetV3(config['dataset_dir'], split_train, train_transform)
+    val_data = ConcatCustomPhotometricDatasetV3(config['dataset_dir'], split_val, val_transform, split=False)
+
     use_sampler = config.get('use_sampler', False)
         
     if use_sampler:
         print(f">>> SingleLoader: MODE = PK SAMPLER")
-        df = pd.read_csv(os.path.join(config['dataset_dir'], 'train_set.csv'))
+        df = pd.read_csv(os.path.join(config['dataset_dir'], f'{split_train}_set.csv'))
         unique_ids = sorted(df['id'].unique())
         id_to_label = {id_val: i for i, id_val in enumerate(unique_ids)}
         labels_list = [id_to_label[row['id']] for _, row in df.iterrows()]
@@ -469,10 +457,10 @@ def create_concatv3_multitask_dataloader(config, train_transform, test_transform
             num_workers=config['num_workers'],
         )
             
-    test_dataloader = DataLoader(
-        test_data,
+    val_dataloader = DataLoader(
+        val_data,
         batch_size=config['batch_size'],
         shuffle=False,
         num_workers=config['num_workers'],
     )
-    return train_dataloader, test_dataloader
+    return train_dataloader, val_dataloader

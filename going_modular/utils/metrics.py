@@ -1,17 +1,17 @@
 from tabulate import tabulate
 
 class ProgressMeter(object):
-    def __init__(self, train_metrics, test_metrics, prefix=""):
+    def __init__(self, train_metrics, val_metrics, prefix=""):
         """
         Hiển thị tiến trình training với các giá trị train và test.
 
         Args:
             train_metrics (dict): Từ điển chứa tên tham số và giá trị của train.
-            test_metrics (dict): Từ điển chứa tên tham số và giá trị của test.
+            val_metrics (dict): Từ điển chứa tên tham số và giá trị của val.
             prefix (str): Tiêu đề hoặc tiền tố cho mỗi epoch.
         """
         self.train_metrics = train_metrics
-        self.test_metrics = test_metrics
+        self.val_metrics = val_metrics
         self.prefix = prefix
 
     
@@ -28,30 +28,31 @@ class ProgressMeter(object):
             "auc_gender", "auc_spectacles", "auc_facial_hair", "auc_pose",
             "auc_emotion", "auc_id_cosine", "auc_id_euclidean"
         ]
+        centroid_metrics = ["centroid_margin", "centroid_j"]
 
         # Tạo bảng hiển thị từ các metric
-        headers = ["Metric", "Train", "Test"]
+        headers = ["Metric", "Train", "Val"]
         rows = []
 
         # Sắp xếp các metrics theo order loss trước auc
-        for metric in loss_metrics + auc_metrics:
-            rows.append([metric, self.train_metrics.get(metric, "-"), self.test_metrics.get(metric, "-")])
+        for metric in loss_metrics + auc_metrics + centroid_metrics:
+            rows.append([metric, self.train_metrics.get(metric, "-"), self.val_metrics.get(metric, "-")])
 
         # Sử dụng tabulate để tạo bảng
         print(tabulate(rows, headers=headers, tablefmt="fancy_grid"))
         
 class ConcatProgressMeter(object):
-    def __init__(self, train_metrics, test_metrics, prefix=""):
+    def __init__(self, train_metrics, val_metrics, prefix=""):
         """
-        Hiển thị tiến trình training với các giá trị train và test.
+        Hiển thị tiến trình training với các giá trị train và val.
 
         Args:
             train_metrics (dict): Từ điển chứa tên tham số và giá trị của train.
-            test_metrics (dict): Từ điển chứa tên tham số và giá trị của test.
+            val_metrics (dict): Từ điển chứa tên tham số và giá trị của val.
             prefix (str): Tiêu đề hoặc tiền tố cho mỗi epoch.
         """
         self.train_metrics = train_metrics
-        self.test_metrics = test_metrics
+        self.val_metrics = val_metrics
         self.prefix = prefix
 
     
@@ -68,14 +69,15 @@ class ConcatProgressMeter(object):
             "auc_gender", "auc_spectacles", "auc_facial_hair", "auc_pose",
             "auc_emotion", "auc_id_cosine", "auc_id_euclidean"
         ]
+        centroid_metrics = ["centroid_margin", "centroid_j"]
 
         # Tạo bảng hiển thị từ các metric
-        headers = ["Metric", "Train", "Test"]
+        headers = ["Metric", "Train", "Val"]
         rows = []
 
         # Sắp xếp các metrics theo order loss trước auc
-        for metric in loss_metrics + auc_metrics:
-            rows.append([metric, self.train_metrics.get(metric, "-"), self.test_metrics.get(metric, "-")])
+        for metric in loss_metrics + auc_metrics + centroid_metrics:
+            rows.append([metric, self.train_metrics.get(metric, "-"), self.val_metrics.get(metric, "-")])
 
         # Sử dụng tabulate để tạo bảng
         print(tabulate(rows, headers=headers, tablefmt="fancy_grid"))

@@ -24,34 +24,43 @@ class MultiMetricEarlyStopping:
             min_delta (float): Minimum change in monitored value to qualify as an improvement.
             patience (int): Number of epochs with no improvement after which training will be stopped.
             verbose (int): Verbosity mode. >0 will print logs.
-            mode (str): One of {'min', 'max'}.
+            mode (str or dict): One of {'min', 'max'} for all metrics, or dict {metric_key: 'min'|'max'} for per-metric mode.
             monitor_keys (list): List of metric keys to monitor.
             save_dir (str): Directory to save the best weights for each metric.
+            start_from_epoch (int): Start monitoring from this epoch (0-indexed).
         """
         self.min_delta = min_delta
         self.patience = patience
         self.verbose = verbose
-        self.mode = mode
         self.monitor_keys = monitor_keys or []
         self.start_from_epoch = start_from_epoch
         self.save_dir = save_dir
 
-        if mode not in ['min', 'max']:
-            raise ValueError(f"Invalid mode '{mode}', must be 'min' or 'max'.")
+        # Resolve per-metric modes
+        if isinstance(mode, dict):
+            self.modes = {key: mode.get(key, 'min') for key in self.monitor_keys}
+        else:
+            if mode not in ['min', 'max']:
+                raise ValueError(f"Invalid mode '{mode}', must be 'min' or 'max'.")
+            self.modes = {key: mode for key in self.monitor_keys}
 
         self.monitor_ops = {}
         self.best_values = {}
         self.counters = {}
         self.early_stop = False
 
-        # Initialize tracking for each metric
+        # Initialize tracking for each metric with per-metric mode
         for key in self.monitor_keys:
-            if mode == 'min':
-                self.monitor_ops[key] = lambda current, best: current < best - min_delta
+            m = self.modes[key]
+            if m == 'min':
+                # Fix late binding: capture min_delta in default argument
+                self.monitor_ops[key] = lambda current, best, md=min_delta: current < best - md
                 self.best_values[key] = float('inf')
-            elif mode == 'max':
-                self.monitor_ops[key] = lambda current, best: current > best + min_delta
+            elif m == 'max':
+                self.monitor_ops[key] = lambda current, best, md=min_delta: current > best + md
                 self.best_values[key] = -float('inf')
+            else:
+                raise ValueError(f"Invalid mode '{m}' for metric '{key}', must be 'min' or 'max'.")
             self.counters[key] = 0
 
         # Create save directory if specified

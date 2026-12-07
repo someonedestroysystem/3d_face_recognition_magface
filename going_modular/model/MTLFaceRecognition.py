@@ -92,6 +92,18 @@ class MTLFaceRecognition(torch.nn.Module):
         return logits
     
     
+    # Trả về embedding ID đã chuẩn hóa L2 (dùng cho centroid metrics)
+    def get_id_embedding_l2_norm(self, x):
+        (
+            (x_spectacles, x_non_spectacles),
+            (x_facial_hair, x_non_facial_hair),
+            (x_emotion, x_non_emotion),
+            (x_pose, x_non_pose),
+            (x_gender, x_id)
+        ) = self.backbone(x)
+        x_id = self.id_head.id_embedding(x_id)
+        return torch.nn.functional.normalize(x_id, p=2, dim=1)
+    
     # Trả về các task khác như bình thường trừ id chỉ trả về embedding
     def get_result(self, x):
         (
@@ -133,3 +145,7 @@ class MTLFaceRecognition(torch.nn.Module):
         x_id = self.id_head.id_embedding(x_id)
         
         return x_spectacles, x_facial_hair, x_pose, x_emotion, x_gender, x_id
+
+    def get_embedding_l2_norm(self, x):
+        embeddings = self.get_embedding(x)
+        return [torch.nn.functional.normalize(embedding, p=2, dim=1) for embedding in embeddings]

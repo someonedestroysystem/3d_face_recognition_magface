@@ -4,7 +4,8 @@ from torch.utils.data import DataLoader
 from torch.optim import Optimizer
 from torch.utils.tensorboard import SummaryWriter
 
-from ..utils.roc_auc import compute_auc
+from ..metrics.roc_auc import compute_auc, gather_data, compute_auc_from_data
+from ..metrics.centroid_metrics import compute_centroid_metrics
 from ..utils.metrics import ProgressMeter
 from ..utils.MultiMetricEarlyStopping import MultiMetricEarlyStopping
 from ..utils.ModelCheckPoint import ModelCheckpoint
@@ -20,12 +21,12 @@ def fit(
     start_epoch: int,
     model: Module,
     train_dataloader: DataLoader,
-    test_dataloader: DataLoader,
+    val_dataloader: DataLoader,
     criterion: Module,
     optimizer: Optimizer,
     scheduler,
     early_stopping: MultiMetricEarlyStopping,
-    model_checkpoint: ModelCheckpoint
+    model_checkpoint: ModelCheckpoint,
 ):
     log_dir = os.path.abspath(conf['experiment_dir'] + '/logs')
     writer = SummaryWriter(log_dir=log_dir)
@@ -49,17 +50,17 @@ def fit(
         ) = train_epoch(train_dataloader, model, criterion, optimizer, device)
         
         (   
-            test_loss_gender,
-            test_loss_da_gender,
-            test_loss_emotion,
-            test_loss_da_emotion,
-            test_loss_pose,
-            test_loss_da_pose,
-            test_loss_facial_hair,
-            test_loss_da_facial_hair,
-            test_loss_spectacles,
-            test_loss_da_spectacles
-        ) = test_epoch(test_dataloader, model, criterion, device)
+            val_loss_gender,
+            val_loss_da_gender,
+            val_loss_emotion,
+            val_loss_da_emotion,
+            val_loss_pose,
+            val_loss_da_pose,
+            val_loss_facial_hair,
+            val_loss_da_facial_hair,
+            val_loss_spectacles,
+            val_loss_da_spectacles
+        ) = test_epoch(val_dataloader, model, criterion, device)
         
         train_auc = compute_auc(train_dataloader, model, device)
         train_gender_auc = train_auc['gender']
@@ -70,68 +71,75 @@ def fit(
         train_id_cosine_auc = train_auc['id_cosine']
         train_id_euclidean_auc = train_auc['id_euclidean']
         
-        test_auc = compute_auc(test_dataloader, model, device)
-        test_gender_auc = test_auc['gender']
-        test_spectacles_auc = test_auc['spectacles']
-        test_facial_hair_auc = test_auc['facial_hair']
-        test_pose_auc = test_auc['pose']
-        test_emotion_auc = test_auc['emotion']
-        test_id_cosine_auc = test_auc['id_cosine']
-        test_id_euclidean_auc = test_auc['id_euclidean']
+        val_data = gather_data(val_dataloader, model, device)
+        val_auc = compute_auc_from_data(val_data)
+        val_gender_auc = val_auc['gender']
+        val_spectacles_auc = val_auc['spectacles']
+        val_facial_hair_auc = val_auc['facial_hair']
+        val_pose_auc = val_auc['pose']
+        val_emotion_auc = val_auc['emotion']
+        val_id_cosine_auc = val_auc['id_cosine']
+        val_id_euclidean_auc = val_auc['id_euclidean']
+        val_centroid = compute_centroid_metrics(val_data)
+        val_centroid_margin = val_centroid['centroid_margin']
+        val_centroid_j = val_centroid['centroid_j']
         
         # Log các giá trị vào TensorBoard
         writer.add_scalar('Loss/train', train_loss, epoch+1)
         
         writer.add_scalars(main_tag='Loss/gender', tag_scalar_dict={
-            'train': train_loss_gender, 'test': test_loss_gender}, global_step=epoch+1)
+            'train': train_loss_gender, 'val': val_loss_gender}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='Loss/da_gender', tag_scalar_dict={
-            'train': train_loss_da_gender, 'test': test_loss_da_gender}, global_step=epoch+1)
+            'train': train_loss_da_gender, 'val': val_loss_da_gender}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='Loss/spectacles', tag_scalar_dict={
-            'train': train_loss_spectacles, 'test': test_loss_spectacles}, global_step=epoch+1)
+            'train': train_loss_spectacles, 'val': val_loss_spectacles}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='Loss/da_spectacles', tag_scalar_dict={
-            'train': train_loss_da_spectacles, 'test': test_loss_da_spectacles}, global_step=epoch+1)
+            'train': train_loss_da_spectacles, 'val': val_loss_da_spectacles}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='Loss/facial_hair', tag_scalar_dict={
-            'train': train_loss_facial_hair, 'test': test_loss_facial_hair}, global_step=epoch+1)
+            'train': train_loss_facial_hair, 'val': val_loss_facial_hair}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='Loss/da_facial_hair', tag_scalar_dict={
-            'train': train_loss_da_facial_hair, 'test': test_loss_da_facial_hair}, global_step=epoch+1)
+            'train': train_loss_da_facial_hair, 'val': val_loss_da_facial_hair}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='Loss/pose', tag_scalar_dict={
-            'train': train_loss_pose, 'test': test_loss_pose}, global_step=epoch+1)
+            'train': train_loss_pose, 'val': val_loss_pose}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='Loss/da_pose', tag_scalar_dict={
-            'train': train_loss_da_pose, 'test': test_loss_da_pose}, global_step=epoch+1)
+            'train': train_loss_da_pose, 'val': val_loss_da_pose}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='Loss/emotion', tag_scalar_dict={
-            'train': train_loss_emotion, 'test': test_loss_emotion}, global_step=epoch+1)
+            'train': train_loss_emotion, 'val': val_loss_emotion}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='Loss/da_emotion', tag_scalar_dict={
-            'train': train_loss_da_emotion, 'test': test_loss_da_emotion}, global_step=epoch+1)
+            'train': train_loss_da_emotion, 'val': val_loss_da_emotion}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='AUC/cosine', tag_scalar_dict={
-            'train': train_id_cosine_auc, 'test': test_id_cosine_auc}, global_step=epoch+1)
+            'train': train_id_cosine_auc, 'val': val_id_cosine_auc}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='AUC/euclidean', tag_scalar_dict={
-            'train': train_id_euclidean_auc, 'test': test_id_euclidean_auc}, global_step=epoch+1)
+            'train': train_id_euclidean_auc, 'val': val_id_euclidean_auc}, global_step=epoch+1)
 
         writer.add_scalars(main_tag='AUC/gender', tag_scalar_dict={
-            'train': train_gender_auc, 'test': test_gender_auc}, global_step=epoch+1)
+            'train': train_gender_auc, 'val': val_gender_auc}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='AUC/spectacles', tag_scalar_dict={
-            'train': train_spectacles_auc, 'test': test_spectacles_auc}, global_step=epoch+1)
+            'train': train_spectacles_auc, 'val': val_spectacles_auc}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='AUC/facial_hair', tag_scalar_dict={
-            'train': train_facial_hair_auc, 'test': test_facial_hair_auc}, global_step=epoch+1)
+            'train': train_facial_hair_auc, 'val': val_facial_hair_auc}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='AUC/pose', tag_scalar_dict={
-            'train': train_pose_auc, 'test': test_pose_auc}, global_step=epoch+1)
+            'train': train_pose_auc, 'val': val_pose_auc}, global_step=epoch+1)
         
         writer.add_scalars(main_tag='AUC/emotion', tag_scalar_dict={
-            'train': train_emotion_auc, 'test': test_emotion_auc}, global_step=epoch+1)
+            'train': train_emotion_auc, 'val': val_emotion_auc}, global_step=epoch+1)
+        
+        writer.add_scalar('Centroid_margin', val_centroid_margin, global_step=epoch+1)
+        writer.add_scalar('Centroid_j', val_centroid_j, global_step=epoch+1)
         
         train_metrics = {
             "loss": train_loss,
@@ -156,35 +164,49 @@ def fit(
         }
 
         test_metrics = {
-            "loss_gender": test_loss_gender,
-            "loss_da_gender": test_loss_da_gender,
-            "loss_emotion": test_loss_emotion,
-            "loss_da_emotion": test_loss_da_emotion,
-            "loss_pose": test_loss_pose,
-            "loss_da_pose": test_loss_da_pose,
-            "loss_facial_hair": test_loss_facial_hair,
-            "loss_da_facial_hair": test_loss_da_facial_hair,
-            "loss_spectacles": test_loss_spectacles,
-            "loss_da_spectacles": test_loss_da_spectacles,
-            "auc_gender": test_gender_auc,
-            "auc_spectacles": test_spectacles_auc,
-            "auc_facial_hair": test_facial_hair_auc,
-            "auc_pose": test_pose_auc,
-            "auc_emotion": test_emotion_auc,
-            "auc_id_cosine": test_id_cosine_auc,
-            "auc_id_euclidean": test_id_euclidean_auc,
+            "loss_gender": val_loss_gender,
+            "loss_da_gender": val_loss_da_gender,
+            "loss_emotion": val_loss_emotion,
+            "loss_da_emotion": val_loss_da_emotion,
+            "loss_pose": val_loss_pose,
+            "loss_da_pose": val_loss_da_pose,
+            "loss_facial_hair": val_loss_facial_hair,
+            "loss_da_facial_hair": val_loss_da_facial_hair,
+            "loss_spectacles": val_loss_spectacles,
+            "loss_da_spectacles": val_loss_da_spectacles,
+            "auc_gender": val_gender_auc,
+            "auc_spectacles": val_spectacles_auc,
+            "auc_facial_hair": val_facial_hair_auc,
+            "auc_pose": val_pose_auc,
+            "auc_emotion": val_emotion_auc,
+            "auc_id_cosine": val_id_cosine_auc,
+            "auc_id_euclidean": val_id_euclidean_auc,
+            "centroid_margin": val_centroid_margin,
+            "centroid_j": val_centroid_j,
         }
 
 
         process = ProgressMeter(
             train_metrics=train_metrics,
-            test_metrics=test_metrics,
+            val_metrics=test_metrics,
             prefix=f"Epoch {epoch + 1}:"
         )
 
         process.display()
         model_checkpoint(model, optimizer, epoch + 1)
-        early_stopping([test_id_cosine_auc, test_id_euclidean_auc], model, epoch + 1)
+        es_metric_map = {
+            'cosine_auc': val_id_cosine_auc,
+            'euclidean_auc': val_id_euclidean_auc,
+            'centroid_margin': val_centroid_margin,
+            'centroid_j': val_centroid_j,
+            'auc_gender': val_gender_auc,
+            'auc_spectacles': val_spectacles_auc,
+            'auc_facial_hair': val_facial_hair_auc,
+            'auc_pose': val_pose_auc,
+            'auc_emotion': val_emotion_auc,
+        }
+        es_values = [es_metric_map[k] for k in early_stopping.monitor_keys]
+        early_stopping(es_values, model, epoch + 1)
         
         if early_stopping.early_stop:
             break
@@ -192,7 +214,7 @@ def fit(
         scheduler.step(epoch)
         
     writer.close()
- 
+
     
 def train_epoch(
     train_dataloader: DataLoader, 

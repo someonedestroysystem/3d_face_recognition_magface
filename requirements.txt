@@ -3,11 +3,11 @@ scipy
 opencv-python
 opencv-python-headless
 matplotlib
-mtcnn[tensorflow]
-tensorflow==2.16.1
+tensorflow
 mplcursors
 albumentations
 scikit-image
 seaborn
 termcolor
 timm
+openexr
