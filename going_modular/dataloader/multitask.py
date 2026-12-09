@@ -15,6 +15,17 @@ seed = 42
 torch.manual_seed(seed)
 random.seed(seed)
 
+# Dataset chỉ có 2 split chính: train và test.
+# probe/gallery là 2 subset của test, dùng cho đánh giá open-set.
+VALID_SPLITS = ['train', 'test', 'probe', 'gallery']
+
+
+def resolve_metadata_path(dataset_dir, split):
+    if split not in VALID_SPLITS:
+        raise ValueError(f"split phải thuộc {VALID_SPLITS}, nhận được: {split}")
+    return Path(dataset_dir) / f"{split}_set.csv"
+
+
 class LoadImage:
     @staticmethod
     def load_exr(filepath):
@@ -49,9 +60,9 @@ class LoadImage:
 
 class CustomPhotometricDataset(Dataset):
     
-    def __init__(self, dataset_dir: str, split: str, transform, data_type: str = 'normalmap', train: bool = True):
+    def __init__(self, dataset_dir: str, split: str, transform, data_type: str = 'normalmap'):
         '''
-            split = ['train', 'val', 'train_minh', 'val_minh']
+            split = ['train', 'test', 'probe', 'gallery']
             data_type = ['normalmap', 'depthmap', 'albedo']
         '''
         self.dataset_dir = Path(dataset_dir)
@@ -59,9 +70,7 @@ class CustomPhotometricDataset(Dataset):
         self.data_type = data_type.lower()
         
         # 1. Xác định file CSV dựa vào tham số train
-        if split not in ['train', 'val', 'train_minh', 'val_minh']:
-            raise ValueError(f"split phải là train/val/train_minh/val_minh, nhận được: {split}")
-        self.metadata_path = self.dataset_dir / f"{split}_set.csv"
+        self.metadata_path = resolve_metadata_path(self.dataset_dir, split)
         
         if not self.metadata_path.exists():
             raise FileNotFoundError(f"Không tìm thấy file metadata tại: {self.metadata_path}")
@@ -90,9 +99,7 @@ class CustomPhotometricDataset(Dataset):
             
         # 4. Lấy danh sách classes từ cột 'id' trong CSV
         self.classes = sorted(self.df['id'].astype(str).unique().tolist())
-        
-        self.weightclass = self.__calculate_weight_class()
-        
+
     def __len__(self):
         return len(self.paths)
     
@@ -118,29 +125,13 @@ class CustomPhotometricDataset(Dataset):
         row = self.df.iloc[index]
         return row["Gender"], row["Spectacles"], row["Facial_Hair"], row["Pose"], row["Emotion"]
 
-    def __calculate_weight_class(self):
-        df = pd.read_csv(self.metadata_path)
-        
-        label_columns = ['id', 'Gender', 'Spectacles', 'Facial_Hair', 'Pose', 'Emotion']
-        
-         # Calculate the relative frequency and alpha_t for each class in each label column
-        weight_class = {}
-        for column in label_columns:
-            value_counts = df[column].value_counts(normalize=True)  # Tần suất tương đối
-            alpha_t = (1 / value_counts) / (1 / value_counts).sum()  # Normalize để tổng bằng 1
-            weight_class[column] = alpha_t.to_dict()
-        
-        return weight_class
-
 
 class ConcatCustomPhotometricDatasetV3(Dataset):
     
     def __init__(self, dataset_dir:str, split:str, transform):
         self.dataset_dir = Path(dataset_dir)
         
-        if split not in ['train', 'val', 'train_minh', 'val_minh']:
-            raise ValueError(f"split phải là train/val/train_minh/val_minh, nhận được: {split}")
-        self.metadata_path = self.dataset_dir / f"{split}_set.csv"
+        self.metadata_path = resolve_metadata_path(self.dataset_dir, split)
         
         # Đọc file CSV MỘT LẦN DUY NHẤT và lưu vào self.df
         self.df = pd.read_csv(self.metadata_path)
@@ -223,7 +214,7 @@ class ConcatCustomPhotometricDatasetV3(Dataset):
             torch.from_numpy(numpy_depth).permute(2, 0, 1)
         ), dim=0)
         y = torch.tensor([label_index, gender, spectacles, facial_hair, pose, emotion], dtype=torch.int)
-        return X, y, index
+        return X, y
         
 
 class ConcatCustomPhotometricDatasetV2(Dataset):
@@ -235,9 +226,7 @@ class ConcatCustomPhotometricDatasetV2(Dataset):
         self.data_type_2 = data_type_2.lower()
         
         # 1. Xác định file CSV dựa vào tham số train
-        if split not in ['train', 'val', 'train_minh', 'val_minh']:
-            raise ValueError(f"split phải là train/val/train_minh/val_minh, nhận được: {split}")
-        self.metadata_path = self.dataset_dir / f"{split}_set.csv"
+        self.metadata_path = resolve_metadata_path(self.dataset_dir, split)
         
         if not self.metadata_path.exists():
             raise FileNotFoundError(f"Không tìm thấy file metadata tại: {self.metadata_path}")
@@ -341,23 +330,15 @@ class UniqueIdBatchSampler(Sampler):
     def __len__(self): return len(self.labels) // self.batch_size
 
 
-def create_multitask_dataloader(config, train_transform, val_transform, is_minh_dataset=False) -> Tuple[DataLoader, DataLoader]:
-    
-    if is_minh_dataset:
-        split_train = 'train_minh'
-        split_val = 'val_minh'
-    else:
-        split_train = 'train'
-        split_val = 'val'
-        
-    train_data = CustomPhotometricDataset(config['dataset_dir'], split_train, train_transform, config['type'])
-    val_data = CustomPhotometricDataset(config['dataset_dir'], split_val, val_transform, config['type'])
+def create_multitask_dataloader(config, train_transform, test_transform) -> Tuple[DataLoader, DataLoader]:
+    train_data = CustomPhotometricDataset(config['dataset_dir'], 'train', train_transform, config['type'])
+    test_data = CustomPhotometricDataset(config['dataset_dir'], 'test', test_transform, config['type'])
 
     use_sampler = config.get('use_sampler', False)
-    
+
     if use_sampler:
-        print(f">>> SingleLoader: MODE = PK SAMPLER")
-        df = pd.read_csv(os.path.join(config['dataset_dir'], f'{split_train}_set.csv'))
+        print(">>> SingleLoader: MODE = PK SAMPLER")
+        df = pd.read_csv(resolve_metadata_path(config['dataset_dir'], 'train'))
         unique_ids = sorted(df['id'].unique())
         id_to_label = {id_val: i for i, id_val in enumerate(unique_ids)}
         labels_list = [id_to_label[row['id']] for _, row in df.iterrows()]
@@ -366,40 +347,39 @@ def create_multitask_dataloader(config, train_transform, val_transform, is_minh_
             batch_sampler=UniqueIdBatchSampler(labels_list, batch_size=config['batch_size']),
             num_workers=config['num_workers'],
         )
-    else:    
+    else:
         train_dataloader = DataLoader(
             train_data,
             batch_size=config['batch_size'],
             shuffle=True,
             num_workers=config['num_workers'],
         )
-    
-    val_dataloader = DataLoader(
-        val_data,
+
+    test_dataloader = DataLoader(
+        test_data,
         batch_size=64,
         shuffle=False,
         num_workers=config['num_workers'],
     )
-    
-    return train_dataloader, val_dataloader, train_data.weightclass
+
+    return train_dataloader, test_dataloader
 
 
-def create_concatv2_multitask_dataloader(config, train_transform, val_transform, is_minh_dataset=False) ->Tuple[DataLoader, DataLoader]:
-    if is_minh_dataset:
-        split_train = 'train_minh'
-        split_val = 'val_minh'
-    else:
-        split_train = 'train'
-        split_val = 'val'
-            
-    train_data = ConcatCustomPhotometricDatasetV2(config['dataset_dir'], split_train, config['type_1'], config['type_2'], train_transform)
-    test_data = ConcatCustomPhotometricDatasetV2(config['dataset_dir'], split_val, config['type_1'], config['type_2'], val_transform, train=False)
-    
+def create_concatv2_multitask_dataloader(config, train_transform, test_transform) -> Tuple[DataLoader, DataLoader]:
+    train_data = ConcatCustomPhotometricDatasetV2(
+        config['dataset_dir'], 'train',
+        config['type_1'], config['type_2'], train_transform,
+    )
+    test_data = ConcatCustomPhotometricDatasetV2(
+        config['dataset_dir'], 'test',
+        config['type_1'], config['type_2'], test_transform,
+    )
+
     use_sampler = config.get('use_sampler', False)
-        
+
     if use_sampler:
-        print(f">>> SingleLoader: MODE = PK SAMPLER")
-        df = pd.read_csv(os.path.join(config['dataset_dir'], f'{split_train}_set.csv'))
+        print(">>> SingleLoader: MODE = PK SAMPLER")
+        df = pd.read_csv(resolve_metadata_path(config['dataset_dir'], 'train'))
         unique_ids = sorted(df['id'].unique())
         id_to_label = {id_val: i for i, id_val in enumerate(unique_ids)}
         labels_list = [id_to_label[row['id']] for _, row in df.iterrows()]
@@ -408,39 +388,32 @@ def create_concatv2_multitask_dataloader(config, train_transform, val_transform,
             batch_sampler=UniqueIdBatchSampler(labels_list, batch_size=config['batch_size']),
             num_workers=config['num_workers'],
         )
-    else:    
+    else:
         train_dataloader = DataLoader(
             train_data,
             batch_size=config['batch_size'],
             shuffle=True,
             num_workers=config['num_workers'],
         )
-        
-    val_dataloader = DataLoader(
+
+    test_dataloader = DataLoader(
         test_data,
         batch_size=config['batch_size'],
         shuffle=False,
         num_workers=config['num_workers'],
     )
-    return train_dataloader, val_dataloader
+    return train_dataloader, test_dataloader
 
 
-def create_concatv3_multitask_dataloader(config, train_transform, val_transform, is_minh_dataset=False) ->Tuple[DataLoader, DataLoader]:
-    if is_minh_dataset:
-        split_train = 'train_minh'
-        split_val = 'val_minh'
-    else:
-        split_train = 'train'
-        split_val = 'val'
-
-    train_data = ConcatCustomPhotometricDatasetV3(config['dataset_dir'], split_train, train_transform)
-    val_data = ConcatCustomPhotometricDatasetV3(config['dataset_dir'], split_val, val_transform, split=False)
+def create_concatv3_multitask_dataloader(config, train_transform, test_transform) -> Tuple[DataLoader, DataLoader]:
+    train_data = ConcatCustomPhotometricDatasetV3(config['dataset_dir'], 'train', train_transform)
+    test_data = ConcatCustomPhotometricDatasetV3(config['dataset_dir'], 'test', test_transform)
 
     use_sampler = config.get('use_sampler', False)
-        
+
     if use_sampler:
-        print(f">>> SingleLoader: MODE = PK SAMPLER")
-        df = pd.read_csv(os.path.join(config['dataset_dir'], f'{split_train}_set.csv'))
+        print(">>> SingleLoader: MODE = PK SAMPLER")
+        df = pd.read_csv(resolve_metadata_path(config['dataset_dir'], 'train'))
         unique_ids = sorted(df['id'].unique())
         id_to_label = {id_val: i for i, id_val in enumerate(unique_ids)}
         labels_list = [id_to_label[row['id']] for _, row in df.iterrows()]
@@ -449,18 +422,52 @@ def create_concatv3_multitask_dataloader(config, train_transform, val_transform,
             batch_sampler=UniqueIdBatchSampler(labels_list, batch_size=config['batch_size']),
             num_workers=config['num_workers'],
         )
-    else:    
+    else:
         train_dataloader = DataLoader(
             train_data,
             batch_size=config['batch_size'],
             shuffle=True,
             num_workers=config['num_workers'],
         )
-            
-    val_dataloader = DataLoader(
-        val_data,
+
+    test_dataloader = DataLoader(
+        test_data,
         batch_size=config['batch_size'],
         shuffle=False,
         num_workers=config['num_workers'],
     )
-    return train_dataloader, val_dataloader
+    return train_dataloader, test_dataloader
+
+
+def create_probe_gallery_dataloaders(config, transform, concat=False):
+    """Tạo 2 dataloader probe/gallery (shuffle=False) cho đánh giá open-set.
+
+    Dùng split `probe` / `gallery` (1 ảnh/ID trong gallery).
+    """
+    if concat:
+        probe_data = ConcatCustomPhotometricDatasetV2(
+            config['dataset_dir'], 'probe',
+            config['type_1'], config['type_2'], transform
+        )
+        gallery_data = ConcatCustomPhotometricDatasetV2(
+            config['dataset_dir'], 'gallery',
+            config['type_1'], config['type_2'], transform
+        )
+    else:
+        probe_data = CustomPhotometricDataset(
+            config['dataset_dir'], 'probe', transform, config['type']
+        )
+        gallery_data = CustomPhotometricDataset(
+            config['dataset_dir'], 'gallery', transform, config['type']
+        )
+
+    batch_size = config.get('eval_batch_size', 64)
+    probe_loader = DataLoader(
+        probe_data, batch_size=batch_size, shuffle=False,
+        num_workers=config['num_workers'],
+    )
+    gallery_loader = DataLoader(
+        gallery_data, batch_size=batch_size, shuffle=False,
+        num_workers=config['num_workers'],
+    )
+    return probe_loader, gallery_loader

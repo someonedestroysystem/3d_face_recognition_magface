@@ -3,11 +3,12 @@ scipy
 opencv-python
 opencv-python-headless
 matplotlib
-tensorflow
 mplcursors
 albumentations
 scikit-image
+scikit-learn
 seaborn
 termcolor
 timm
+tensorboard
 openexr

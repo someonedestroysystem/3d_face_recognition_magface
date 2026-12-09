@@ -6,6 +6,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 from ..metrics.roc_auc import compute_auc, gather_data, compute_auc_from_data
 from ..metrics.centroid_metrics import compute_centroid_metrics
+from ..metrics.open_set import evaluate_open_set
 from ..utils.metrics import ConcatProgressMeter
 from ..utils.MultiMetricEarlyStopping import MultiMetricEarlyStopping
 from ..utils.ModelCheckPoint import ModelCheckpoint
@@ -26,11 +27,15 @@ def fit(
     optimizer: Optimizer,
     scheduler,
     early_stopping: MultiMetricEarlyStopping,
-    model_checkpoint: ModelCheckpoint
+    model_checkpoint: ModelCheckpoint,
+    probe_dataloader: DataLoader = None,
+    gallery_dataloader: DataLoader = None,
+    open_set_kwargs: dict = None,
 ):
     log_dir = os.path.abspath(conf['experiment_dir'] + '/logs')
     writer = SummaryWriter(log_dir=log_dir)
     device = conf['device']
+    open_set_kwargs = open_set_kwargs or {}
     
     for epoch in range(start_epoch, conf['epochs']):
         
@@ -70,9 +75,8 @@ def fit(
         test_emotion_auc = test_auc['emotion']
         test_id_cosine_auc = test_auc['id_cosine']
         test_id_euclidean_auc = test_auc['id_euclidean']
-        test_centroid = compute_centroid_metrics(test_data)
+        test_centroid = compute_centroid_metrics(test_data, n_boot=0)
         test_centroid_margin = test_centroid['centroid_margin']
-        test_centroid_j = test_centroid['centroid_j']
         
         # Log các giá trị vào TensorBoard
         writer.add_scalar('Loss/train', train_loss, epoch+1)
@@ -114,7 +118,10 @@ def fit(
             'train': train_emotion_auc, 'test': test_emotion_auc}, global_step=epoch+1)
         
         writer.add_scalar('Centroid/test_margin', test_centroid_margin, global_step=epoch+1)
-        writer.add_scalar('Centroid/test_j', test_centroid_j, global_step=epoch+1)
+        writer.add_scalar('Centroid/test_d_prime', test_centroid['d_prime'], global_step=epoch+1)
+        writer.add_scalar('Centroid/test_fisher_ratio', test_centroid['fisher_ratio'], global_step=epoch+1)
+        writer.add_scalar('Verification/test_eer', test_centroid['eer'], global_step=epoch+1)
+        writer.add_scalar('Verification/test_auc', test_centroid['verification_auc'], global_step=epoch+1)
         
         train_metrics = {
             "loss": train_loss,
@@ -147,39 +154,77 @@ def fit(
             "auc_id_cosine": test_id_cosine_auc,
             "auc_id_euclidean": test_id_euclidean_auc,
             "centroid_margin": test_centroid_margin,
-            "centroid_j": test_centroid_j,
+            "d_prime": test_centroid['d_prime'],
+            "fisher_ratio": test_centroid['fisher_ratio'],
+            "eer": test_centroid['eer'],
+            "verification_auc": test_centroid['verification_auc'],
         }
 
 
         process = ConcatProgressMeter(
             train_metrics=train_metrics,
-            val_metrics=test_metrics,
+            test_metrics=test_metrics,
             prefix=f"Epoch {epoch + 1}:"
         )
 
         process.display()
 
         model_checkpoint(model, optimizer, epoch + 1)
-        es_metric_map = {
-            'cosine_auc': test_id_cosine_auc,
-            'euclidean_auc': test_id_euclidean_auc,
-            'centroid_margin': test_centroid_margin,
-            'centroid_j': test_centroid_j,
-            'auc_gender': test_gender_auc,
-            'auc_spectacles': test_spectacles_auc,
-            'auc_facial_hair': test_facial_hair_auc,
-            'auc_pose': test_pose_auc,
-            'auc_emotion': test_emotion_auc,
-        }
-        es_values = [es_metric_map[k] for k in early_stopping.monitor_keys]
-        early_stopping(es_values, model, epoch + 1)
+        if early_stopping:
+            es_metric_map = {
+                'cosine_auc': test_id_cosine_auc,
+                'euclidean_auc': test_id_euclidean_auc,
+                'centroid_margin': test_centroid_margin,
+                'd_prime': test_centroid['d_prime'],
+                'fisher_ratio': test_centroid['fisher_ratio'],
+                'eer': test_centroid['eer'],
+                'verification_auc': test_centroid['verification_auc'],
+                'auc_gender': test_gender_auc,
+                'auc_spectacles': test_spectacles_auc,
+                'auc_facial_hair': test_facial_hair_auc,
+                'auc_pose': test_pose_auc,
+                'auc_emotion': test_emotion_auc,
+            }
+            es_testues = [es_metric_map[k] for k in early_stopping.monitor_keys]
+            early_stopping(es_testues, model, epoch + 1)
         
-        if early_stopping.early_stop:
-            break
+            if early_stopping.early_stop:
+                break
         
         scheduler.step(epoch)
-        
+
+    # Centroid metrics cuối cùng với bootstrap CI (dùng embedding của epoch cuối).
+    final_centroid = compute_centroid_metrics(
+        test_data,
+        n_boot=int(open_set_kwargs.get('n_boot', 1000)),
+        seed=int(open_set_kwargs.get('seed', 42)),
+    )
+    print("\n=== CENTROID (final, 95% bootstrap CI) ===")
+    for key in ('centroid_margin', 'd_prime', 'fisher_ratio', 'eer', 'verification_auc'):
+        ci = final_centroid.get(f'{key}_ci')
+        print(f"  {key}: {final_centroid[key]}  CI={ci}")
+        writer.add_scalar(f'CentroidFinal/{key}', final_centroid[key], global_step=conf['epochs'])
+        if ci is not None:
+            writer.add_scalar(f'CentroidFinal/{key}_lo', ci[0], global_step=conf['epochs'])
+            writer.add_scalar(f'CentroidFinal/{key}_hi', ci[1], global_step=conf['epochs'])
+
+    open_set_results = None
+    if probe_dataloader is not None and gallery_dataloader is not None:
+        open_set_results = evaluate_open_set(
+            model,
+            probe_dataloader,
+            gallery_dataloader,
+            device,
+            **open_set_kwargs,
+        )
+        print("\n=== OPEN-SET (probe/gallery) ===")
+        for key, testue in open_set_results.items():
+            print(f"  {key}: {testue}")
+            if key != 'cmc' and isinstance(testue, (int, float)):
+                writer.add_scalar(f'OpenSet/{key}', testue, global_step=conf['epochs'])
+
     writer.close()
+    return open_set_results
  
     
 def train_epoch(

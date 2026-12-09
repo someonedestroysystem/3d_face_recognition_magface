@@ -14,21 +14,26 @@
    2. Cải thiện thuật toán crop bằng cách thêm padding vào để được ô vuông sau đó mới resize. Sử dụng landmark ở vùng mũi làm tâm bounding box để mở rộng.
    3. Thay đổi phương pháp Solve PnP thành sử dụng mô hình 6DRepNet để detect Pose, ghi nhận thấy pose chính xác hơn. Sử dụng label này thay cho label pose trong quá trình nhận diện khuôn mặt.
 
-## Cách chia tập dataset
+## Cách chia tập dataset (cập nhật: 2 tập)
 
-1. Minh
-   1. Chia thành 2 tập chính là train và test. Tập test chia thành 2 tập probe và galery. Thuật toán như sau
-      1. Train set: chứa các ids có số phiên chụp là 1, (2-3), (>=8) - theo metadata của Minh. Metadata của Hoàng có nhiều dữ liệu hơn.
-      2. Test set (probe/gallery set): chứa các ids có số phiên chụp là (4-7) - theo metadata của Minh
-         - Trong đó probe ưu tiên ảnh "đẹp" đầu tiên (probe=emotion=0)
-   2. Tuy nhiên khi huấn luyện lại dùng tập test như tập validate. Lúc huấn luyện xong lấy kết quả tập validate làm kết quả huấn luyện sau cùng => Data leak.
-2. Chia lại thành 3 tập train, validate, test (galery/probe).
-   1. Hướng 1: Cố gắng giữ nguyên cách chia của Minh
-      1. Giữ nguyên các id trong tập test(probe/gallery) của Minh
-      2. Với các id còn lại ném vào tập train, do dataset nhiều hơn nên có thể có thêm id so với tập của Minh
-         1. Chia tiếp tập train theo tỷ lệ
-   2. Hướng 2: Chia dataset cân bằng.
-      1. Chia lại, đảm bảo cân bằng giữa các label (chia random và chọn seed đảm bảo cân bằng nhất.
+Dataset này chỉ dùng **2 tập**:
+
+1. **Train set**: giữ nguyên tập train ban đầu - toàn bộ id KHÔNG thuộc test của Minh.
+   - Không chia tiếp 80:20 thành train/val.
+   - Không có id test nào lọt vào train.
+2. **Test set của dataset này**: gồm `probe` + `gallery`, lưu thành `test_set`.
+   - `gallery`: 1 mẫu/id; `probe`: 1 mẫu/id (ưu tiên khác session và `Emotion == 0`).
+   - File có cột `subset` = `gallery`/`probe` để đánh giá open-set.
+3. Kết quả cuối cùng cần **test lại trên một dataset khác** (cross-dataset). Test của dataset này chỉ dùng để chọn checkpoint/early stopping và báo cáo nội bộ.
+
+Sinh file bằng `preprocess/6_1_Minh_strategy_split.ipynb`. Kết quả hiện tại:
+
+| Split | IDs | Samples | File |
+|---|---:|---:|---|
+| Train | 363 | 2692 | `train_set.csv` |
+| Test (gallery + probe) | 68 | 136 | `test_set.csv` |
+| Gallery | 68 | 68 | `gallery_set.csv` |
+| Probe | 68 | 68 | `probe_set.csv` |
 
 ## Cách huấn luyện
 
@@ -36,71 +41,58 @@
 
 Cách cũ không sử dụng early stopping và dừng train khi đến epoch cuối cùng → Rủi ro overfit. Do huấn luyện theo kiểu open-set FR (id tập train và val khác nhau hoàn toàn), nên không có val_loss, các tham số auc_cosine, auc_euclidean đều gần sấp sỉ là 1 ở trong vài epoch đầu tiên → Không đủ cơ sở đánh giá.
 
-### Metrics mới đề xuất
+### Metrics mới (đã cài đặt trong `going_modular/metrics/`)
 
-Sử dụng các metric mới dựa trên cosine similarity giữa embedding và tâm cụm (centroid) của từng ID trên tập validation:
+Mục tiêu: khi AUC bão hòa trên dataset nhỏ/sạch, vẫn có tín hiệu để chọn checkpoint và báo cáo đúng bản chất open-set.
 
-**0. Ký hiệu: Cosine similarity**
+**1. Centroid Margin (LOO)**
 
-Đo góc giữa hai embedding (độc lập với độ lớn norm):
-
-$$
-s_{ij} = \cos(\theta_{ij}) = \hat{\mathbf{x}}_i^\top \hat{\mathbf{x}}_j = \frac{\mathbf{x}_i^\top \mathbf{x}_j}{\Vert{}\mathbf{x}_i\Vert{}_2 \Vert{}\mathbf{x}_j\Vert{}_2} \in [-1, 1]
-$$
-
-- Cặp cùng ID có xu hướng **$s_{ij} \to 1$**.
-- Cặp khác ID có xu hướng **$s_{ij} \to 0$** (hoặc âm nếu góc lớn).
-
-**1. Centroid Margin**
-
-Giả sử tập validation có $N$ mẫu, thuộc về tập các ID phân biệt $\mathcal{C}$ (mỗi ID $c \in \mathcal{C}$ có tập chỉ số mẫu $\mathcal{I}_c$ với $\vert{}\mathcal{I}_c\vert{} \ge 2$). Với mỗi mẫu $i \in \{1, \dots, N\}$, mô hình trích xuất vector embedding $\mathbf{x}_i \in \mathbb{R}^d$ (trước tầng phân loại) và chuẩn hóa L2:
+Với mỗi mẫu $i$ thuộc ID $c$:
 
 $$
-\hat{\mathbf{x}}_i = \frac{\mathbf{x}_i}{\Vert{}\mathbf{x}_i\Vert{}_2 + \epsilon}
+m_i = \hat{\mathbf{x}}_i^\top \mathbf{w}_{c}^{-i}
+      - \max_{c' \neq c} \hat{\mathbf{x}}_i^\top \mathbf{w}_{c'},
+\qquad
+\text{Centroid Margin} = \frac{1}{N}\sum_i m_i
 $$
 
-Tâm cụm chuẩn hóa của ID $c$ (tính trực tiếp từ các mẫu thuộc ID $c$ trên tập validation, không dùng trọng số FC của tập train):
+Trong đó $\mathbf{w}_{c}^{-i}$ là centroid **leave-one-out** (bỏ chính mẫu $i$), tránh thổi phồng $s^+$.
+Metric này đo biên an toàn trung bình giữa ID của mình và ID gần nhất.
+
+**2. d-prime (thay cho `centroid_j`)**
 
 $$
-\mathbf{w}_c = \frac{\sum_{i \in \mathcal{I}_c} \hat{\mathbf{x}}_i}{\left\Vert{}\sum_{i \in \mathcal{I}_c} \hat{\mathbf{x}}_i\right\Vert{}_2 + \epsilon}
+d' = \frac{\mu_{\text{same}} - \mu_{\text{diff}}}
+{\sqrt{\tfrac12\left(\sigma_{\text{same}}^2 + \sigma_{\text{diff}}^2\right)}}
 $$
 
-Với một mẫu $i$ có nhãn ID là $y_i$:
+Tính trên phân bố cặp same/different ID. Có nền tảng signal detection theory, không bị "game" bởi phép dịch hằng số như `mean/std`.
 
-- Độ tương đồng với tâm cụm của chính ID đó: $s_i^+ = \hat{\mathbf{x}}_i^\top \mathbf{w}_{y_i}$
-- Độ tương đồng lớn nhất với tâm cụm của một ID khác (hard negative centroid): $s_i^- = \max_{c \in \mathcal{C},\, c \neq y_i} \hat{\mathbf{x}}_i^\top \mathbf{w}_c$
-- Margin của riêng mẫu $i$: $m_i = s_i^+ - s_i^-$
-
-Công thức Centroid Margin:
+**3. Fisher ratio**
 
 $$
-\text{Centroid Margin} = \bar{m} = \frac{1}{N} \sum_{i=1}^{N} m_i = \frac{1}{N} \sum_{i=1}^{N} \left( \hat{\mathbf{x}}_i^\top \mathbf{w}_{y_i} - \max_{c \neq y_i} \hat{\mathbf{x}}_i^\top \mathbf{w}_c \right)
+J = \frac{\operatorname{tr}(S_b)}{\operatorname{tr}(S_w)}
 $$
 
-Ý nghĩa: Đo khoảng cách trung bình giữa mức độ "giống chính tâm ID của mình" và mức độ "giống tâm ID khác gần nhất" của từng mẫu trên tập validation. Vì sao hữu ích khi AUC/accuracy đã bão hòa: Ngay cả khi mọi mẫu đều có $m_i > 0$ (tức phân loại/xếp hạng đã đạt mức rất cao hoặc 100%), việc tiếp tục huấn luyện tốt hơn sẽ kéo mẫu sát tâm ID của nó hơn ($s_i^+$ tăng) và đẩy ra xa tâm ID đối thủ gần nhất ($s_i^-$ giảm). Khi đó $\bar{m}$ tiếp tục tăng, phản ánh biên an toàn (margin) giữa các ID đang rộng ra. Độ phức tạp: Chỉ so từng mẫu với $C$ tâm cụm ($O(N \cdot C)$), nhẹ hơn nhiều so với so sánh mọi cặp ảnh với nhau ($O(N^2)$).
+Tỉ số scatter between-class / within-class (LDA). Đo cụm có tách biệt và chặt hay không.
 
-**2. Centroid J (chỉ số phân tách theo tâm cụm)**
+**4. Verification + EVT**
 
-Đặt độ lệch chuẩn của các giá trị $m_i$ trên tập validation là:
+- EER, AUROC trên các cặp same/different ID.
+- `TAR@FAR` tại FAR = 1e-2, 1e-3, 1e-4.
+- Với FAR thấp, dùng **EVT**: fit Generalized Pareto Distribution (GPD) cho đuôi trên của impostor scores rồi ngoại suy ngưỡng, thay vì ước lượng empirical (quá ít mẫu).
 
-$$
-\sigma_m = \sqrt{\frac{1}{N} \sum_{i=1}^{N} (m_i - \bar{m})^2}
-$$
+**5. Bootstrap CI**
 
-Khi đó Centroid J được định nghĩa là:
+Tất cả metric có CI 95% bằng **cluster bootstrap trên identity** (`n_boot=1000` khi đánh giá cuối; tắt trong training cho nhanh). Với 68 ID, CI là bắt buộc để tránh kết luận từ nhiễu.
 
-$$
-\text{Centroid J} = \frac{\bar{m}}{\sigma_m + \epsilon}
-$$
+**6. Open-set trên probe/gallery**
 
-Ý nghĩa: Là Centroid Margin đã chuẩn hóa theo độ phân tán ($\sigma_m$) — lấy trung bình margin chia cho độ lệch chuẩn của margin. Vai trò của độ lệch chuẩn $\sigma_m$: $\bar{m}$ chỉ cho biết mức chênh trung bình, còn $\sigma_m$ cho biết sự đồng đều giữa các mẫu. Nếu có nhiều mẫu có $m_i$ thấp (nằm sát ranh giới nhầm lẫn) trong khi vài mẫu khác có $m_i$ rất cao, $\sigma_m$ sẽ lớn và kéo $\text{Centroid J}$ xuống. Ngược lại, khi các cụm embedding co chặt và đồng đều hơn qua các epoch, $\sigma_m$ giảm và/hoặc $\bar{m}$ tăng → Centroid J tăng rõ rệt.
-
-Ứng dụng cho early stopping / chọn checkpoint: Trong bối cảnh dữ liệu nhỏ và sạch khiến các chỉ số ranking dễ chạm trần sớm, Centroid J nhạy hơn với việc tinh chỉnh cấu trúc không gian embedding và độ ổn định của các cụm ID trên tập validation.
-
-### Mối quan hệ giữa hai metric
-
-- **Centroid Margin ($\bar{m}$)** trả lời câu hỏi: Trung bình mỗi mẫu cách tâm ID khác gần nhất bao xa?
-- **Centroid J** trả lời câu hỏi: Khoảng cách đó có đồng đều và ổn định trên toàn bộ tập validation hay không?
+- Identification: Rank-1, Rank-5, Rank-10, CMC, mAP.
+- Verification: EER, AUROC, TAR@FAR.
+- Open-set identification: DIR@FAR.
+- Gallery gộp 1 template/ID (mean embedding + L2 normalize); probe giữ từng ảnh.
+- Attribute AUROC được tính đúng **one-vs-rest** (macro) thay vì "correctness vs confidence".
 
 # C. Thực nghiệm
 
