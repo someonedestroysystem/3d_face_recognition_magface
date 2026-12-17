@@ -1,27 +1,25 @@
-dataset: photometric_db_new
-experiment: single_normalmap_convnextv2
-dataset_dir: Photometric_DB_New
-dataset_loader: scripts.loaders.photometric_db_new:create_dataloaders
-type: normalmap
-backbone: convnextv2_tiny
-use_sampler: false
-epochs: 159
-num_workers: 4
-batch_size: 64
-image_size: 112
-base_lr: 1.0e-4
-seed: 42
-save_freq: 5
-loss_gender_weight: 1.0
-loss_da_gender_weight: 0.1
-loss_emotion_weight: 0.5
-loss_da_emotion_weight: 0.1
-loss_pose_weight: 1.0
-loss_da_pose_weight: 0.1
-loss_spectacles_weight: 0.5
-loss_da_spectacles_weight: 0.1
-loss_facial_hair_weight: 0.5
-loss_da_facial_hair_weight: 0.1
-open_set:
-  n_boot: 1000
-  seed: 42
+environment: local
+run_dir: runs/photometric_db_new
+gdrive_dir: gdrive:runs/photometric_db_new
+
+CONFIGURATION:
+  dataset_dir: Photometric_DB_New
+  type: normalmap
+  backbone: convnextv2_tiny
+  use_sampler: false
+  epochs: 159
+  num_workers: 4
+  batch_size: 64
+  image_size: 112
+  base_lr: 1.0e-4
+  num_classes: null
+  loss_gender_weight: 1.0
+  loss_da_gender_weight: 0.1
+  loss_emotion_weight: 0.5
+  loss_da_emotion_weight: 0.1
+  loss_pose_weight: 1.0
+  loss_da_pose_weight: 0.1
+  loss_spectacles_weight: 0.5
+  loss_da_spectacles_weight: 0.1
+  loss_facial_hair_weight: 0.5
+  loss_da_facial_hair_weight: 0.1
