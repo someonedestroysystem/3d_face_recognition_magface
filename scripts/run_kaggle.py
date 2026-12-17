@@ -129,16 +129,35 @@ def resolve_username(account, env, cfg_dir):
         except Exception:
             pass
 
+    # CLI cũ (ví dụ 2.2.5) không ghi cache ra file: gọi KaggleApi để lấy username
+    probe = (
+        "from kaggle.api.kaggle_api_extended import KaggleApi\n"
+        "api = KaggleApi()\n"
+        "api.authenticate()\n"
+        "print('__KAGGLE_USER__=' + str(api.config_values.get('username', '')))\n"
+    )
     res = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    for line in (res.stdout or "").splitlines():
+        if line.startswith("__KAGGLE_USER__="):
+            username = line.split("=", 1)[1].strip()
+            if username:
+                return username
+
+    # Fallback: cache của CLI mới sau khi chạy 1 lệnh cần xác thực
+    res_cli = subprocess.run(
         ["kaggle", "datasets", "list", "--page-size", "1"],
         capture_output=True,
         text=True,
         env=env,
     )
-    if res.returncode != 0:
-        msg = (res.stderr or res.stdout or "").strip()
+    if res_cli.returncode != 0:
+        msg = (res_cli.stderr or res_cli.stdout or res.stderr or res.stdout or "").strip()
         raise SystemExit(f"Không xác thực được Kaggle API token: {msg}")
-
     if cache.is_file():
         try:
             username = json.loads(cache.read_text(encoding="utf-8")).get("username")
@@ -146,7 +165,7 @@ def resolve_username(account, env, cfg_dir):
                 return username
         except Exception:
             pass
-    raise SystemExit("Đã xác thực token nhưng không đọc được username từ cache của Kaggle CLI")
+    raise SystemExit("Đã xác thực token nhưng không lấy được username từ Kaggle CLI")
 
 
 def main():
