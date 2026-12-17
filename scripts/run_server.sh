@@ -77,10 +77,11 @@ if ! $REMOTE_PYTHON -m going_modular.runners.$MODE --config '$CONFIG' --run-id '
   exit 1
 fi
 cp "\$LOG" '$RUN_BASE/$RUN_ID/train.log'
-rclone copy '$RUN_BASE/$RUN_ID' '$GDRIVE/$RUN_ID'
+ARCHIVE='$RUN_BASE/$RUN_ID.tar.gz'
+tar -czf "\$ARCHIVE" -C '$RUN_BASE' '$RUN_ID'
+rclone copyto "\$ARCHIVE" '$GDRIVE/$RUN_ID.tar.gz'
 rm -rf '$RUN_BASE/$RUN_ID'
-rm -f "\$LOG"
-rm -f '$REMOTE_ROOT/_run_$RUN_ID.sh'
+rm -f "\$ARCHIVE" "\$LOG" '$REMOTE_ROOT/_run_$RUN_ID.sh'
 EOF
 
 ssh "$VM_HOST" "mkdir -p '$REMOTE_ROOT'"
@@ -93,9 +94,9 @@ python3 "$ROOT/scripts/record_run.py" \
   --account-or-host "$VM_HOST" \
   --config "$CONFIG" \
   --run-location "$VM_HOST:$REMOTE_ROOT/$RUN_BASE/$RUN_ID" \
-  --drive-location "$GDRIVE/$RUN_ID" \
+  --drive-location "$GDRIVE/$RUN_ID.tar.gz" \
   --status launched
 
 echo "[server] Đã gửi job nền. Có thể tắt máy."
-echo "[server] Khi quay lại, kết quả nằm trên Drive: $GDRIVE/$RUN_ID"
+echo "[server] Khi quay lại, kết quả nằm trên Drive: $GDRIVE/$RUN_ID.tar.gz"
 echo "[server] Nhớ ghi vào: $ROOT/runs_summary.csv"

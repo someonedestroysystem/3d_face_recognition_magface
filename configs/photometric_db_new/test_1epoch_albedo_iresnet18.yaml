@@ -1,0 +1,25 @@
+environment: kaggle
+run_dir: runs/photometric_db_new
+gdrive_dir: gdrive:runs/photometric_db_new
+
+CONFIGURATION:
+  dataset_dir: Photometric_DB_New
+  type: albedo
+  backbone: miresnet18
+  use_sampler: false
+  epochs: 1
+  num_workers: 4
+  batch_size: 64
+  image_size: 112
+  base_lr: 1.0e-4
+  num_classes: null
+  loss_gender_weight: 1.0
+  loss_da_gender_weight: 0.1
+  loss_emotion_weight: 0.5
+  loss_da_emotion_weight: 0.1
+  loss_pose_weight: 1.0
+  loss_da_pose_weight: 0.1
+  loss_spectacles_weight: 0.5
+  loss_da_spectacles_weight: 0.1
+  loss_facial_hair_weight: 0.5
+  loss_da_facial_hair_weight: 0.1

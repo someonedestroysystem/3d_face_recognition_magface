@@ -291,8 +291,12 @@ def ensure_rclone():
 
 rclone = ensure_rclone()
 run_dir = os.path.join("/kaggle/working", "{run_base}", "{run_id}")
-dest = "{gdrive_dir}/{run_id}"
-subprocess.run([rclone, "--config", rclone_conf_path, "copy", run_dir, dest], check=True)
+archive = os.path.join("/kaggle/working", "{run_id}.tar.gz")
+import tarfile
+with tarfile.open(archive, "w:gz") as tar:
+    tar.add(run_dir, arcname="{run_id}")
+dest = "{gdrive_dir}/{run_id}.tar.gz"
+subprocess.run([rclone, "--config", rclone_conf_path, "copyto", archive, dest], check=True)
 print("Uploaded to", dest)
 '''
         (kernel_dir / "kernel_entry.py").write_text(entry, encoding="utf-8")
@@ -327,13 +331,13 @@ print("Uploaded to", dest)
                 "--account-or-host", user,
                 "--config", args.config,
                 "--run-location", f"kaggle:{user}/{slug}",
-                "--drive-location", f"{gdrive_dir}/{run_id}",
+                "--drive-location", f"{gdrive_dir}/{run_id}.tar.gz",
                 "--status", "pushed",
             ],
             check=True,
         )
         print(f"[kaggle] Đã push kernel {user}/{slug} (account #{idx}). Có thể tắt máy.")
-        print(f"[kaggle] Kernel sẽ tự upload lên Drive: {gdrive_dir}/{run_id}")
+        print(f"[kaggle] Kernel sẽ tự upload lên Drive: {gdrive_dir}/{run_id}.tar.gz")
         print(f"[kaggle] Nhớ ghi vào: {SUMMARY}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
