@@ -13,3 +13,4 @@ timm
 tensorboard
 openexr
 pyyaml
+tabulate

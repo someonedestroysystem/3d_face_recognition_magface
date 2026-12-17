@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Chạy nền trên server: train -> upload Google Drive -> xóa run khỏi server.
+# Chạy nền trên server: tải dataset từ Kaggle -> train -> upload Drive -> xóa dataset + run.
 # Chỉ cần bấm rồi tắt máy; kết quả sẽ có trên Drive sau khi train xong.
 #
 # Cách dùng:
 #   ./scripts/run_server.sh configs/photometric_db_new/single_albedo_iresnet18.yaml
-#   (hoặc ./scripts/run_server.sh user@host <config.yaml>)
-# Cấu hình SSH_HOST trong .env; tùy chọn REMOTE_DATASET_DIR trong .env.
+#   ./scripts/run_server.sh hpc configs/...                         # dùng alias ssh
+#   ./scripts/run_server.sh user@host configs/...                   # server khác
+# Cấu hình SSH_HOST trong .env (có thể là "hpc" hoặc "user@host").
+# SSH_REMOTE_ROOT trong .env (ví dụ /home/hpc/test1).
+# Tùy chọn: REMOTE_CONDA_ENV=torch (tự nhận nếu có env torch), REMOTE_CONDA_SH.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,19 +27,32 @@ elif [ "$#" -ge 2 ]; then
   VM_HOST="$1"
   CONFIG="$2"
 else
-  echo "Usage: $0 <config.yaml>  (SSH_HOST trong .env) hoặc $0 <user@host> <config.yaml>" >&2
+  echo "Usage: $0 <config.yaml>  (SSH_HOST trong .env) hoặc $0 <host> <config.yaml>" >&2
   exit 1
 fi
 
 if [ -z "${VM_HOST:-}" ]; then
-  echo "Thiếu SSH_HOST (thêm vào .env hoặc truyền user@host)" >&2
+  echo "Thiếu SSH_HOST (thêm vào .env hoặc truyền host/alias)" >&2
   exit 1
 fi
 
-INIT_DIR="${REMOTE_ROOT:-${SSH_REMOTE_ROOT:-fr_workspace}}"
-REMOTE_ROOT="$INIT_DIR"
-REMOTE_PYTHON="${REMOTE_PYTHON:-python3}"
-REMOTE_DATASET_DIR="${REMOTE_DATASET_DIR:-}"
+REMOTE_ROOT="${REMOTE_ROOT:-${SSH_REMOTE_ROOT:-fr_workspace}}"
+REMOTE_CONDA_ENV="${REMOTE_CONDA_ENV:-}"
+REMOTE_CONDA_SH="${REMOTE_CONDA_SH:-/opt/anaconda3/etc/profile.d/conda.sh}"
+KAGGLE_DATA_DATASET="${KAGGLE_DATA_DATASET:-sullyvan2002/photometric-db-new}"
+
+KAGGLE_TOKEN="${KAGGLE_1_TOKEN:-${KAGGLE_2_TOKEN:-${KAGGLE_3_TOKEN:-${KAGGLE_4_TOKEN:-${KAGGLE_5_TOKEN:-}}}}}"
+if [ -z "$KAGGLE_TOKEN" ]; then
+  echo "Thiếu Kaggle API token trong .env (KAGGLE_1_TOKEN...) để server tải dataset" >&2
+  exit 1
+fi
+
+LOCAL_RCLONE="$(command -v rclone || true)"
+LOCAL_RCLONE_CONF="${RCLONE_CONFIG_PATH:-$HOME/.config/rclone/rclone.conf}"
+if [ -z "$LOCAL_RCLONE" ] || [ ! -f "$LOCAL_RCLONE_CONF" ]; then
+  echo "Thiếu rclone local hoặc file config ($LOCAL_RCLONE_CONF)" >&2
+  exit 1
+fi
 
 MODE="$(python3 -c "import sys,yaml; c=yaml.safe_load(open(sys.argv[1]))['CONFIGURATION']; print('concat' if ('checkpoint_1' in c or 'type_1' in c) else 'single')" "$CONFIG")"
 EXP="$(basename "$CONFIG" .yaml)"
@@ -49,18 +65,24 @@ print(c.get("run_dir", "runs"), c.get("gdrive_dir", "gdrive:runs"))
 PY
 )
 GDRIVE="${GDRIVE_RAW%/}"
-DATASET_ARG=""
-if [ -n "$REMOTE_DATASET_DIR" ]; then
-  DATASET_ARG="--dataset-dir '$REMOTE_DATASET_DIR'"
-fi
 
-echo "[server] host=$VM_HOST config=$CONFIG run_id=$RUN_ID mode=$MODE"
+echo "[server] host=$VM_HOST config=$CONFIG run_id=$RUN_ID mode=$MODE root=$REMOTE_ROOT"
 
-ssh "$VM_HOST" "mkdir -p '$REMOTE_ROOT'"
+ssh "$VM_HOST" "mkdir -p '$REMOTE_ROOT' '$REMOTE_ROOT/bin'"
 rsync -az \
   --exclude '__pycache__' --exclude '*.pyc' \
   "$ROOT/going_modular" "$ROOT/configs" "$ROOT/requirements.txt" \
   "$VM_HOST:$REMOTE_ROOT/"
+
+# Đảm bảo server có rclone và config Drive (đặt trong REMOTE_ROOT, không đụng thư mục khác)
+REMOTE_RCLONE="$(ssh "$VM_HOST" "command -v rclone 2>/dev/null || true" | tr -d '\r' | tail -1)"
+if [ -z "$REMOTE_RCLONE" ]; then
+  scp "$LOCAL_RCLONE" "$VM_HOST:$REMOTE_ROOT/bin/rclone" >/dev/null
+  ssh "$VM_HOST" "chmod +x '$REMOTE_ROOT/bin/rclone'"
+  REMOTE_RCLONE="$REMOTE_ROOT/bin/rclone"
+fi
+scp "$LOCAL_RCLONE_CONF" "$VM_HOST:$REMOTE_ROOT/.rclone.conf" >/dev/null
+ssh "$VM_HOST" "chmod 600 '$REMOTE_ROOT/.rclone.conf'"
 
 # Script chạy nền trên server
 TMP_DIR="$(mktemp -d)"
@@ -69,24 +91,48 @@ REMOTE_SCRIPT="$TMP_DIR/run_remote.sh"
 cat > "$REMOTE_SCRIPT" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+export KAGGLE_API_TOKEN='$KAGGLE_TOKEN'
+export RCLONE_CONFIG='$REMOTE_ROOT/.rclone.conf'
 cd '$REMOTE_ROOT'
-mkdir -p '$RUN_BASE'
+
+if [ -n '$REMOTE_CONDA_ENV' ]; then
+  source '$REMOTE_CONDA_SH' && conda activate '$REMOTE_CONDA_ENV'
+elif [ -d "\$HOME/.conda/envs/torch" ] && [ -f '$REMOTE_CONDA_SH' ]; then
+  source '$REMOTE_CONDA_SH' && conda activate torch
+fi
+
+RUN_DIR='$RUN_BASE/$RUN_ID'
 LOG='$RUN_BASE/$RUN_ID.log'
-if ! $REMOTE_PYTHON -m going_modular.runners.$MODE --config '$CONFIG' --run-id '$RUN_ID' --environment server $DATASET_ARG > "\$LOG" 2>&1; then
+DL_DIR='_datasets/$RUN_ID'
+CFG_DIR='_kaggle_cfg/$RUN_ID'
+mkdir -p '$RUN_BASE' "\$DL_DIR" "\$CFG_DIR"
+export KAGGLE_CONFIG_DIR="\$CFG_DIR"
+cleanup() {
+  rm -rf "\$DL_DIR" "\$CFG_DIR"
+}
+trap cleanup EXIT
+
+if ! (
+  kaggle datasets download -d '$KAGGLE_DATA_DATASET' -p "\$DL_DIR" --unzip
+  rm -f "\$DL_DIR"/*.zip
+  DATASET_DIR=\$(find "\$DL_DIR" -maxdepth 4 -name train_set.csv | head -1 | xargs -r dirname)
+  if [ -z "\$DATASET_DIR" ]; then echo "Không tìm thấy train_set.csv trong dataset tải về"; exit 1; fi
+  python -m going_modular.runners.$MODE --config '$CONFIG' --run-id '$RUN_ID' --environment server --dataset-dir "\$DATASET_DIR"
+) > "\$LOG" 2>&1; then
   echo "TRAIN FAILED" >> "\$LOG"
   exit 1
 fi
-cp "\$LOG" '$RUN_BASE/$RUN_ID/train.log'
+
+cp "\$LOG" "\$RUN_DIR/train.log"
 ARCHIVE='$RUN_BASE/$RUN_ID.tar.gz'
 tar -czf "\$ARCHIVE" -C '$RUN_BASE' '$RUN_ID'
-rclone copyto "\$ARCHIVE" '$GDRIVE/$RUN_ID.tar.gz'
-rm -rf '$RUN_BASE/$RUN_ID'
-rm -f "\$ARCHIVE" "\$LOG" '$REMOTE_ROOT/_run_$RUN_ID.sh'
+'$REMOTE_RCLONE' copyto "\$ARCHIVE" '$GDRIVE/$RUN_ID.tar.gz'
+rm -rf "\$RUN_DIR"
+rm -f "\$ARCHIVE" "\$LOG" '$REMOTE_ROOT/_run_$RUN_ID.sh' '$REMOTE_ROOT/_run_$RUN_ID.out'
 EOF
 
-ssh "$VM_HOST" "mkdir -p '$REMOTE_ROOT'"
 scp "$REMOTE_SCRIPT" "$VM_HOST:$REMOTE_ROOT/_run_$RUN_ID.sh" >/dev/null
-ssh "$VM_HOST" "chmod +x '$REMOTE_ROOT/_run_$RUN_ID.sh' && nohup setsid bash '$REMOTE_ROOT/_run_$RUN_ID.sh' >/dev/null 2>&1 < /dev/null & echo \$!"
+ssh "$VM_HOST" "chmod +x '$REMOTE_ROOT/_run_$RUN_ID.sh' && nohup setsid bash '$REMOTE_ROOT/_run_$RUN_ID.sh' > '$REMOTE_ROOT/_run_$RUN_ID.out' 2>&1 < /dev/null & echo \$!"
 
 python3 "$ROOT/scripts/record_run.py" \
   --run-id "$RUN_ID" \
