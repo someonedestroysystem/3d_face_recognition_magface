@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Chạy thực nghiệm trên Kaggle bằng Kaggle CLI, tải output và upload lên Google Drive.
+"""Push 1 training kernel lên Kaggle rồi thoát ngay (có thể tắt máy).
+
+Kernel tự upload kết quả lên Google Drive bằng rclone, nên khi quay lại chỉ cần
+vào Drive lấy thư mục của run. Kaggle account lấy từ .env (5 tài khoản).
+Nếu không truyền --account, script tự chọn account theo vòng (dựa trên
+runs_summary.csv).
 
 Cách dùng:
     python scripts/run_kaggle.py --config configs/photometric_db_new/single_albedo_iresnet18.yaml
-
-Yêu cầu:
-- Đã cấu hình kaggle CLI (~/.kaggle/kaggle.json hoặc KAGGLE_USERNAME/KAGGLE_KEY).
-- Local có rclone đã cấu hình remote (gdrive_dir trong config, ví dụ gdrive:runs/...).
-- Dataset ảnh mặc định sullvyan2002/photometric-db-new; override env KAGGLE_DATA_DATASET.
+    python scripts/run_kaggle.py --config ... --account 2
 """
 
 import argparse
-import glob
+import base64
+import csv
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,25 +28,82 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+ENV_FILE = ROOT / ".env"
+SUMMARY = ROOT / "runs_summary.csv"
 
 
-def run(cmd, **kwargs):
+def load_env(path):
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def load_accounts():
+    accounts = {}
+    for key, value in os.environ.items():
+        m = re.match(r"^KAGGLE_?(\d+)_(USERNAME|KEY)$", key)
+        if not m:
+            m = re.match(r"^KAGGLE_(USERNAME|KEY)_(\d+)$", key)
+            if not m:
+                continue
+            field, idx = m.group(1), int(m.group(2))
+        else:
+            idx, field = int(m.group(1)), m.group(2)
+        accounts.setdefault(idx, {})[field.lower()] = value
+    result = []
+    for idx in sorted(accounts):
+        acc = accounts[idx]
+        if acc.get("username") and acc.get("key"):
+            result.append((idx, acc["username"], acc["key"]))
+    return result
+
+
+def count_kaggle_runs():
+    if not SUMMARY.exists():
+        return 0
+    try:
+        with SUMMARY.open(encoding="utf-8") as f:
+            return sum(1 for row in csv.DictReader(f) if row.get("environment") == "kaggle")
+    except Exception:
+        return 0
+
+
+def run(cmd, env=None, check=True):
     print("+", " ".join(str(c) for c in cmd), flush=True)
-    return subprocess.run(cmd, check=True, **kwargs)
-
-
-def detect_username():
-    if os.environ.get("KAGGLE_USERNAME"):
-        return os.environ["KAGGLE_USERNAME"]
-    kj = Path.home() / ".kaggle" / "kaggle.json"
-    return json.loads(kj.read_text())["username"]
+    return subprocess.run(cmd, check=check, env=env)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
+    parser.add_argument("--account", default=None, help="Số thứ tự hoặc username trong .env")
     parser.add_argument("--run-id", default=None)
     args = parser.parse_args()
+
+    load_env(ENV_FILE)
+    accounts = load_accounts()
+    if not accounts:
+        raise SystemExit("Chưa cấu hình KAGGLE_<n>_USERNAME / KAGGLE_<n>_KEY trong .env")
+
+    if args.account is None:
+        idx, user, key = accounts[count_kaggle_runs() % len(accounts)]
+    else:
+        chosen = None
+        for acc in accounts:
+            if str(acc[0]) == str(args.account) or acc[1] == args.account:
+                chosen = acc
+                break
+        if chosen is None:
+            raise SystemExit(f"Không tìm thấy account '{args.account}' trong .env")
+        idx, user, key = chosen
 
     config_path = Path(args.config)
     if not config_path.is_absolute():
@@ -53,17 +113,37 @@ def main():
     mode = "concat" if ("checkpoint_1" in conf or "type_1" in conf) else "single"
     experiment = config_path.stem
     run_id = args.run_id or f"{experiment}_{time.strftime('%Y%m%d-%H%M%S')}"
-
-    user = detect_username()
-    data_ds = os.environ.get("KAGGLE_DATA_DATASET", "sullyvan2002/photometric-db-new")
     config_rel = str(config_path.relative_to(ROOT))
-    run_base = cfg.get("run_dir", "runs")
+    run_base = str(cfg.get("run_dir", "runs"))
     gdrive_dir = str(cfg.get("gdrive_dir", "gdrive:runs")).rstrip("/")
+    data_ds = os.environ.get("KAGGLE_DATA_DATASET", "sullyvan2002/photometric-db-new")
     slug = f"fr-{experiment}".lower().replace("_", "-")[:50]
+
+    rclone_conf = Path(
+        os.environ.get("RCLONE_CONFIG_PATH")
+        or (Path.home() / ".config" / "rclone" / "rclone.conf")
+    ).expanduser()
+    if not rclone_conf.is_file():
+        raise SystemExit(
+            f"Không tìm thấy rclone config: {rclone_conf}. "
+            "Cấu hình rclone hoặc set RCLONE_CONFIG_PATH trong .env"
+        )
+    rclone_b64 = base64.b64encode(rclone_conf.read_bytes()).decode("ascii")
 
     tmp = Path(tempfile.mkdtemp(prefix="kaggle_run_"))
     try:
-        # 1. Đóng gói code thành Kaggle dataset fr-code
+        kaggle_cfg_dir = tmp / "kaggle_cfg"
+        kaggle_cfg_dir.mkdir()
+        (kaggle_cfg_dir / "kaggle.json").write_text(
+            json.dumps({"username": user, "key": key}), encoding="utf-8"
+        )
+        os.chmod(kaggle_cfg_dir / "kaggle.json", 0o600)
+        env = os.environ.copy()
+        env["KAGGLE_CONFIG_DIR"] = str(kaggle_cfg_dir)
+        env["KAGGLE_USERNAME"] = user
+        env["KAGGLE_KEY"] = key
+
+        # 1. Code bundle -> Kaggle dataset fr-code
         zip_path = tmp / "fr_code.zip"
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for folder in ("going_modular", "configs"):
@@ -86,22 +166,65 @@ def main():
             ["kaggle", "datasets", "files", f"{user}/fr-code"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
         ).returncode == 0
         if exists:
-            run(["kaggle", "datasets", "version", "-p", str(code_ds), "-m", f"update {run_id}"])
+            run(["kaggle", "datasets", "version", "-p", str(code_ds), "-m", f"update {run_id}"], env=env)
         else:
-            run(["kaggle", "datasets", "create", "-p", str(code_ds)])
+            run(["kaggle", "datasets", "create", "-p", str(code_ds)], env=env)
+        time.sleep(5)
 
-        # 2. Tạo kernel
+        # 2. Kernel entry: train rồi tự upload lên Drive bằng rclone
         kernel_dir = tmp / "kernel"
         kernel_dir.mkdir()
-        entry = f"""import glob, os, subprocess, sys, zipfile
-os.chdir('/kaggle/working')
-z = glob.glob('/kaggle/input/**/fr_code.zip', recursive=True)[0]
-with zipfile.ZipFile(z) as zf:
-    zf.extractall('.')
-subprocess.run([sys.executable, '-m', 'going_modular.runners.{mode}', '--config', '{config_rel}', '--run-id', '{run_id}', '--environment', 'kaggle'], check=True)
-"""
+        rclone_cfg_file = tmp / "rclone.conf"
+        # Lưu tạm chỉ để kernel decode; nội dung thật nhúng dưới dạng base64
+        entry = f'''import base64, glob, json, os, shutil, subprocess, sys, zipfile
+
+os.chdir("/kaggle/working")
+zip_paths = glob.glob("/kaggle/input/**/fr_code.zip", recursive=True)
+if not zip_paths:
+    raise SystemExit("Không tìm thấy fr_code.zip trong /kaggle/input")
+with zipfile.ZipFile(zip_paths[0]) as zf:
+    zf.extractall(".")
+
+for module_name, package in (("yaml", "pyyaml"), ("OpenEXR", "openexr")):
+    try:
+        __import__(module_name)
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", package], check=True)
+
+rclone_conf_path = "/tmp/rclone.conf"
+with open(rclone_conf_path, "wb") as f:
+    f.write(base64.b64decode("{rclone_b64}"))
+os.chmod(rclone_conf_path, 0o600)
+
+subprocess.run(
+    [sys.executable, "-m", "going_modular.runners.{mode}", "--config", "{config_rel}",
+     "--run-id", "{run_id}", "--environment", "kaggle"],
+    check=True,
+)
+
+def ensure_rclone():
+    p = shutil.which("rclone")
+    if p:
+        return p
+    subprocess.run(
+        ["bash", "-c", "curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && rm -rf /tmp/rclone && mkdir -p /tmp/rclone && unzip -q -o /tmp/rclone.zip -d /tmp/rclone"],
+        check=True,
+    )
+    cands = glob.glob("/tmp/rclone/**/rclone", recursive=True)
+    if not cands:
+        raise SystemExit("Không tải được rclone")
+    os.chmod(cands[0], 0o755)
+    return cands[0]
+
+rclone = ensure_rclone()
+run_dir = os.path.join("/kaggle/working", "{run_base}", "{run_id}")
+dest = "{gdrive_dir}/{run_id}"
+subprocess.run([rclone, "--config", rclone_conf_path, "copy", run_dir, dest], check=True)
+print("Uploaded to", dest)
+'''
         (kernel_dir / "kernel_entry.py").write_text(entry, encoding="utf-8")
         (kernel_dir / "kernel-metadata.json").write_text(
             json.dumps(
@@ -123,44 +246,26 @@ subprocess.run([sys.executable, '-m', 'going_modular.runners.{mode}', '--config'
             encoding="utf-8",
         )
 
-        run(["kaggle", "kernels", "push", "-p", str(kernel_dir)])
+        run(["kaggle", "kernels", "push", "-p", str(kernel_dir)], env=env)
 
-        # 3. Chờ kernel xong
-        for i in range(1, 181):
-            res = subprocess.run(
-                ["kaggle", "kernels", "status", f"{user}/{slug}"],
-                capture_output=True,
-                text=True,
-            )
-            out = (res.stdout + res.stderr).strip()
-            print(f"[{i}] {out}", flush=True)
-            low = out.lower()
-            if "complete" in low:
-                break
-            if "error" in low:
-                raise SystemExit("Kernel Kaggle lỗi")
-            time.sleep(30)
-        else:
-            raise SystemExit("Hết thời gian chờ kernel Kaggle")
-
-        # 4. Tải output, tìm run dir
-        out_dir = tmp / "output"
-        run(["kaggle", "kernels", "output", f"{user}/{slug}", "-p", str(out_dir)])
-        run_infos = sorted(out_dir.rglob("run_info.json"))
-        if not run_infos:
-            raise SystemExit("Không tìm thấy run_info.json trong output Kaggle")
-        remote_run_dir = run_infos[0].parent
-
-        # 5. Upload lên Google Drive rồi giữ lại metadata nhỏ ở local
-        if not shutil.which("rclone"):
-            raise SystemExit("Không tìm thấy rclone local để upload Drive")
-        run(["rclone", "copy", str(remote_run_dir), f"{gdrive_dir}/{run_id}"])
-
-        local_run_dir = ROOT / run_base / run_id
-        local_run_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(remote_run_dir / "run_info.json", local_run_dir / "run_info.json")
-        print(f"[kaggle] Xong. Drive: {gdrive_dir}/{run_id}")
-        print(f"[kaggle] Metadata local: {local_run_dir}/run_info.json")
+        python = sys.executable
+        subprocess.run(
+            [
+                python,
+                str(ROOT / "scripts" / "record_run.py"),
+                "--run-id", run_id,
+                "--environment", "kaggle",
+                "--account-or-host", user,
+                "--config", args.config,
+                "--run-location", f"kaggle:{user}/{slug}",
+                "--drive-location", f"{gdrive_dir}/{run_id}",
+                "--status", "pushed",
+            ],
+            check=True,
+        )
+        print(f"[kaggle] Đã push kernel {user}/{slug} (account #{idx}). Có thể tắt máy.")
+        print(f"[kaggle] Kernel sẽ tự upload lên Drive: {gdrive_dir}/{run_id}")
+        print(f"[kaggle] Nhớ ghi vào: {SUMMARY}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

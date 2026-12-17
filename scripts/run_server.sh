@@ -1,26 +1,46 @@
 #!/usr/bin/env bash
-# Chạy trên server qua SSH, upload kết quả lên Google Drive (rclone) rồi xóa run khỏi server.
-# Cách dùng: ./scripts/run_server.sh user@host configs/photometric_db_new/single_albedo_iresnet18.yaml
-# Yêu cầu: server có python3 + môi trường train, rclone đã cấu hình remote (mặc định gdrive).
-# Có thể đặt: REMOTE_ROOT=fr_workspace REMOTE_DATASET_DIR=/path/tren/server REMOTE_PYTHON=python3
+# Chạy nền trên server: train -> upload Google Drive -> xóa run khỏi server.
+# Chỉ cần bấm rồi tắt máy; kết quả sẽ có trên Drive sau khi train xong.
+#
+# Cách dùng:
+#   ./scripts/run_server.sh configs/photometric_db_new/single_albedo_iresnet18.yaml
+#   (hoặc ./scripts/run_server.sh user@host <config.yaml>)
+# Cấu hình SSH_HOST trong .env; tùy chọn REMOTE_DATASET_DIR trong .env.
 set -euo pipefail
 
-if [ "$#" -lt 2 ]; then
-  echo "Usage: $0 <user@host> <config.yaml>" >&2
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+if [ -f "$ROOT/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$ROOT/.env"
+  set +a
+fi
+
+if [ "$#" -eq 1 ]; then
+  VM_HOST="${SSH_HOST:-}"
+  CONFIG="$1"
+elif [ "$#" -ge 2 ]; then
+  VM_HOST="$1"
+  CONFIG="$2"
+else
+  echo "Usage: $0 <config.yaml>  (SSH_HOST trong .env) hoặc $0 <user@host> <config.yaml>" >&2
   exit 1
 fi
 
-VM_HOST="$1"
-CONFIG="$2"
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
+if [ -z "${VM_HOST:-}" ]; then
+  echo "Thiếu SSH_HOST (thêm vào .env hoặc truyền user@host)" >&2
+  exit 1
+fi
+
+INIT_DIR="${REMOTE_ROOT:-${SSH_REMOTE_ROOT:-fr_workspace}}"
+REMOTE_ROOT="$INIT_DIR"
+REMOTE_PYTHON="${REMOTE_PYTHON:-python3}"
+REMOTE_DATASET_DIR="${REMOTE_DATASET_DIR:-}"
 
 MODE="$(python3 -c "import sys,yaml; c=yaml.safe_load(open(sys.argv[1]))['CONFIGURATION']; print('concat' if ('checkpoint_1' in c or 'type_1' in c) else 'single')" "$CONFIG")"
 EXP="$(basename "$CONFIG" .yaml)"
 RUN_ID="${RUN_ID:-${EXP}_$(date +%Y%m%d-%H%M%S)}"
-REMOTE_ROOT="${REMOTE_ROOT:-fr_workspace}"
-REMOTE_PYTHON="${REMOTE_PYTHON:-python3}"
-REMOTE_DATASET_DIR="${REMOTE_DATASET_DIR:-}"
 
 read -r RUN_BASE GDRIVE_RAW < <(python3 - "$CONFIG" <<'PY'
 import sys, yaml
@@ -29,6 +49,10 @@ print(c.get("run_dir", "runs"), c.get("gdrive_dir", "gdrive:runs"))
 PY
 )
 GDRIVE="${GDRIVE_RAW%/}"
+DATASET_ARG=""
+if [ -n "$REMOTE_DATASET_DIR" ]; then
+  DATASET_ARG="--dataset-dir '$REMOTE_DATASET_DIR'"
+fi
 
 echo "[server] host=$VM_HOST config=$CONFIG run_id=$RUN_ID mode=$MODE"
 
@@ -38,20 +62,40 @@ rsync -az \
   "$ROOT/going_modular" "$ROOT/configs" "$ROOT/requirements.txt" \
   "$VM_HOST:$REMOTE_ROOT/"
 
-TRAIN_CMD="cd '$REMOTE_ROOT' && $REMOTE_PYTHON -m going_modular.runners.${MODE} --config '$CONFIG' --run-id '$RUN_ID' --environment server"
-if [ -n "$REMOTE_DATASET_DIR" ]; then
-  TRAIN_CMD="$TRAIN_CMD --dataset-dir '$REMOTE_DATASET_DIR'"
+# Script chạy nền trên server
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+REMOTE_SCRIPT="$TMP_DIR/run_remote.sh"
+cat > "$REMOTE_SCRIPT" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cd '$REMOTE_ROOT'
+mkdir -p '$RUN_BASE'
+LOG='$RUN_BASE/$RUN_ID.log'
+if ! $REMOTE_PYTHON -m going_modular.runners.$MODE --config '$CONFIG' --run-id '$RUN_ID' --environment server $DATASET_ARG > "\$LOG" 2>&1; then
+  echo "TRAIN FAILED" >> "\$LOG"
+  exit 1
 fi
-ssh "$VM_HOST" "set -e; $TRAIN_CMD"
+cp "\$LOG" '$RUN_BASE/$RUN_ID/train.log'
+rclone copy '$RUN_BASE/$RUN_ID' '$GDRIVE/$RUN_ID'
+rm -rf '$RUN_BASE/$RUN_ID'
+rm -f "\$LOG"
+rm -f '$REMOTE_ROOT/_run_$RUN_ID.sh'
+EOF
 
-REMOTE_RUN_DIR="$REMOTE_ROOT/$RUN_BASE/$RUN_ID"
-# Upload lên Drive (rclone trên server)
-ssh "$VM_HOST" "set -e; rclone copy '$REMOTE_RUN_DIR' '$GDRIVE/$RUN_ID'"
+ssh "$VM_HOST" "mkdir -p '$REMOTE_ROOT'"
+scp "$REMOTE_SCRIPT" "$VM_HOST:$REMOTE_ROOT/_run_$RUN_ID.sh" >/dev/null
+ssh "$VM_HOST" "chmod +x '$REMOTE_ROOT/_run_$RUN_ID.sh' && nohup setsid bash '$REMOTE_ROOT/_run_$RUN_ID.sh' >/dev/null 2>&1 < /dev/null & echo \$!"
 
-# Lưu metadata nhỏ về local rồi xóa run khỏi server
-mkdir -p "$ROOT/$RUN_BASE/$RUN_ID"
-scp "$VM_HOST:$REMOTE_RUN_DIR/run_info.json" "$ROOT/$RUN_BASE/$RUN_ID/run_info.json"
-ssh "$VM_HOST" "set -e; rm -rf '$REMOTE_RUN_DIR'"
+python3 "$ROOT/scripts/record_run.py" \
+  --run-id "$RUN_ID" \
+  --environment server \
+  --account-or-host "$VM_HOST" \
+  --config "$CONFIG" \
+  --run-location "$VM_HOST:$REMOTE_ROOT/$RUN_BASE/$RUN_ID" \
+  --drive-location "$GDRIVE/$RUN_ID" \
+  --status launched
 
-echo "[server] Xong. Kết quả trên Drive: $GDRIVE/$RUN_ID"
-echo "[server] Metadata local: $ROOT/$RUN_BASE/$RUN_ID/run_info.json"
+echo "[server] Đã gửi job nền. Có thể tắt máy."
+echo "[server] Khi quay lại, kết quả nằm trên Drive: $GDRIVE/$RUN_ID"
+echo "[server] Nhớ ghi vào: $ROOT/runs_summary.csv"

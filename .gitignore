@@ -16,3 +16,6 @@ data*
 aireview.md
 .kilo/
 runs/
+
+.env
+runs_summary.csv
