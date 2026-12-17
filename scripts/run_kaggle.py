@@ -94,6 +94,24 @@ def run(cmd, env=None, check=True):
     return subprocess.run(cmd, check=check, env=env)
 
 
+def get_gpu_remaining_hours(env):
+    res = subprocess.run(
+        ["kaggle", "quota", "--format", "json"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout or "").strip()
+        raise RuntimeError(msg or f"kaggle quota exit {res.returncode}")
+    data = json.loads(res.stdout)
+    for item in data:
+        if str(item.get("resource", "")).upper() == "GPU":
+            raw = str(item.get("remaining", "")).strip().lower().replace("h", "")
+            return float(raw)
+    raise RuntimeError("Không đọc được GPU quota")
+
+
 def wait_dataset_ready(user, slug, env, timeout=600):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -205,28 +223,58 @@ def main():
 
     tmp = Path(tempfile.mkdtemp(prefix="kaggle_run_"))
     try:
-        chosen = None
+        threshold = float(os.environ.get("MIN_KAGGLE_GPU_HOURS", "1.5") or 1.5)
+
+        start_idx = 0
         if args.account is None:
-            chosen = accounts[count_kaggle_runs() % len(accounts)]
+            start_idx = count_kaggle_runs() % len(accounts)
         else:
-            for acc in accounts:
+            found_idx = None
+            for i, acc in enumerate(accounts):
                 if str(acc["idx"]) == str(args.account):
-                    chosen = acc
+                    found_idx = i
                     break
-            if chosen is None and not str(args.account).isdigit():
-                for acc in accounts:
+            if found_idx is None and not str(args.account).isdigit():
+                for i, acc in enumerate(accounts):
                     env_t, cfg_t = make_kaggle_env(tmp, acc)
                     try:
                         if resolve_username(acc, env_t, cfg_t) == args.account:
-                            chosen = acc
+                            found_idx = i
                             break
                     except SystemExit:
                         continue
-            if chosen is None:
+            if found_idx is None:
                 raise SystemExit(f"Không tìm thấy account '{args.account}' trong .env")
-        idx = chosen["idx"]
+            start_idx = found_idx
 
-        env, cfg_dir = make_kaggle_env(tmp, chosen)
+        ordered = accounts[start_idx:] + accounts[:start_idx]
+        chosen = None
+        env = None
+        cfg_dir = None
+        for acc in ordered:
+            env_t, cfg_t = make_kaggle_env(tmp, acc)
+            try:
+                remaining = get_gpu_remaining_hours(env_t)
+            except Exception as exc:
+                print(f"[kaggle] account #{acc['idx']}: không lấy được quota ({exc}) -> bỏ qua", flush=True)
+                continue
+            print(f"[kaggle] account #{acc['idx']}: GPU còn {remaining:.2f}h", flush=True)
+            if remaining <= threshold:
+                print(
+                    f"[kaggle] account #{acc['idx']} còn <= {threshold:g}h GPU -> bỏ qua",
+                    flush=True,
+                )
+                continue
+            chosen = acc
+            env = env_t
+            cfg_dir = cfg_t
+            break
+        if chosen is None:
+            raise SystemExit(
+                f"Không có account Kaggle nào còn trên {threshold:g}h GPU free. "
+                "Bỏ qua hoặc thêm account khác vào .env."
+            )
+        idx = chosen["idx"]
         user = resolve_username(chosen, env, cfg_dir)
 
         config_path = Path(args.config)
