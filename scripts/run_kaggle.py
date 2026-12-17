@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Push 1 training kernel lên Kaggle rồi thoát ngay (có thể tắt máy).
 
-Kernel tự upload kết quả lên Google Drive bằng rclone, nên khi quay lại chỉ cần
-vào Drive lấy thư mục của run. Kaggle account lấy từ .env (5 tài khoản).
+Xác thực bằng API token mới của Kaggle (KGAT_..., chỉ cần token, không cần username).
+Token lấy từ .env: KAGGLE_1_TOKEN ... KAGGLE_5_TOKEN.
 Nếu không truyền --account, script tự chọn account theo vòng (dựa trên
-runs_summary.csv).
+runs_summary.csv). Kernel tự upload kết quả lên Google Drive bằng rclone.
 
 Cách dùng:
     python scripts/run_kaggle.py --config configs/photometric_db_new/single_albedo_iresnet18.yaml
@@ -47,22 +47,35 @@ def load_env(path):
 
 
 def load_accounts():
+    """Đọc account Kaggle từ .env.
+
+    Ưu tiên token mới: KAGGLE_<n>_TOKEN (hoặc KAGGLE_TOKEN_<n>).
+    Vẫn tương thích legacy: KAGGLE_<n>_USERNAME + KAGGLE_<n>_KEY.
+    """
     accounts = {}
     for key, value in os.environ.items():
-        m = re.match(r"^KAGGLE_?(\d+)_(USERNAME|KEY)$", key)
-        if not m:
-            m = re.match(r"^KAGGLE_(USERNAME|KEY)_(\d+)$", key)
+        m = re.match(r"^KAGGLE_?(\d+)_(TOKEN|USERNAME|KEY)$", key)
+        if m:
+            idx, field = int(m.group(1)), m.group(2).lower()
+        else:
+            m = re.match(r"^KAGGLE_(TOKEN|USERNAME|KEY)_(\d+)$", key)
             if not m:
                 continue
-            field, idx = m.group(1), int(m.group(2))
-        else:
-            idx, field = int(m.group(1)), m.group(2)
-        accounts.setdefault(idx, {})[field.lower()] = value
+            field, idx = m.group(1).lower(), int(m.group(2))
+        accounts.setdefault(idx, {})[field] = value
+
     result = []
     for idx in sorted(accounts):
         acc = accounts[idx]
-        if acc.get("username") and acc.get("key"):
-            result.append((idx, acc["username"], acc["key"]))
+        if acc.get("token") or (acc.get("username") and acc.get("key")):
+            result.append(
+                {
+                    "idx": idx,
+                    "token": acc.get("token"),
+                    "username": acc.get("username"),
+                    "key": acc.get("key"),
+                }
+            )
     return result
 
 
@@ -81,67 +94,126 @@ def run(cmd, env=None, check=True):
     return subprocess.run(cmd, check=check, env=env)
 
 
+def make_kaggle_env(tmp_root, account):
+    cfg_dir = tmp_root / f"kaggle_cfg_{account['idx']}"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    for key in ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"):
+        env.pop(key, None)
+    env["KAGGLE_CONFIG_DIR"] = str(cfg_dir)
+
+    if account.get("token"):
+        env["KAGGLE_API_TOKEN"] = account["token"]
+    else:
+        (cfg_dir / "kaggle.json").write_text(
+            json.dumps({"username": account["username"], "key": account["key"]}),
+            encoding="utf-8",
+        )
+        os.chmod(cfg_dir / "kaggle.json", 0o600)
+        env["KAGGLE_USERNAME"] = account["username"]
+        env["KAGGLE_KEY"] = account["key"]
+    return env, cfg_dir
+
+
+def resolve_username(account, env, cfg_dir):
+    """Lấy username từ token mới (CLI introspect rồi cache lại)."""
+    if account.get("username"):
+        return account["username"]
+
+    cache = cfg_dir / "access_token_cache.json"
+    if cache.is_file():
+        try:
+            username = json.loads(cache.read_text(encoding="utf-8")).get("username")
+            if username:
+                return username
+        except Exception:
+            pass
+
+    res = subprocess.run(
+        ["kaggle", "datasets", "list", "--page-size", "1"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout or "").strip()
+        raise SystemExit(f"Không xác thực được Kaggle API token: {msg}")
+
+    if cache.is_file():
+        try:
+            username = json.loads(cache.read_text(encoding="utf-8")).get("username")
+            if username:
+                return username
+        except Exception:
+            pass
+    raise SystemExit("Đã xác thực token nhưng không đọc được username từ cache của Kaggle CLI")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
-    parser.add_argument("--account", default=None, help="Số thứ tự hoặc username trong .env")
+    parser.add_argument("--account", default=None, help="Số thứ tự (1..5) hoặc username trong .env")
     parser.add_argument("--run-id", default=None)
     args = parser.parse_args()
 
     load_env(ENV_FILE)
     accounts = load_accounts()
     if not accounts:
-        raise SystemExit("Chưa cấu hình KAGGLE_<n>_USERNAME / KAGGLE_<n>_KEY trong .env")
-
-    if args.account is None:
-        idx, user, key = accounts[count_kaggle_runs() % len(accounts)]
-    else:
-        chosen = None
-        for acc in accounts:
-            if str(acc[0]) == str(args.account) or acc[1] == args.account:
-                chosen = acc
-                break
-        if chosen is None:
-            raise SystemExit(f"Không tìm thấy account '{args.account}' trong .env")
-        idx, user, key = chosen
-
-    config_path = Path(args.config)
-    if not config_path.is_absolute():
-        config_path = (ROOT / config_path).resolve()
-    cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    conf = cfg["CONFIGURATION"]
-    mode = "concat" if ("checkpoint_1" in conf or "type_1" in conf) else "single"
-    experiment = config_path.stem
-    run_id = args.run_id or f"{experiment}_{time.strftime('%Y%m%d-%H%M%S')}"
-    config_rel = str(config_path.relative_to(ROOT))
-    run_base = str(cfg.get("run_dir", "runs"))
-    gdrive_dir = str(cfg.get("gdrive_dir", "gdrive:runs")).rstrip("/")
-    data_ds = os.environ.get("KAGGLE_DATA_DATASET", "sullyvan2002/photometric-db-new")
-    slug = f"fr-{experiment}".lower().replace("_", "-")[:50]
-
-    rclone_conf = Path(
-        os.environ.get("RCLONE_CONFIG_PATH")
-        or (Path.home() / ".config" / "rclone" / "rclone.conf")
-    ).expanduser()
-    if not rclone_conf.is_file():
         raise SystemExit(
-            f"Không tìm thấy rclone config: {rclone_conf}. "
-            "Cấu hình rclone hoặc set RCLONE_CONFIG_PATH trong .env"
+            "Chưa cấu hình KAGGLE_<n>_TOKEN trong .env "
+            "(lấy token tại https://www.kaggle.com/settings/api)"
         )
-    rclone_b64 = base64.b64encode(rclone_conf.read_bytes()).decode("ascii")
 
     tmp = Path(tempfile.mkdtemp(prefix="kaggle_run_"))
     try:
-        kaggle_cfg_dir = tmp / "kaggle_cfg"
-        kaggle_cfg_dir.mkdir()
-        (kaggle_cfg_dir / "kaggle.json").write_text(
-            json.dumps({"username": user, "key": key}), encoding="utf-8"
-        )
-        os.chmod(kaggle_cfg_dir / "kaggle.json", 0o600)
-        env = os.environ.copy()
-        env["KAGGLE_CONFIG_DIR"] = str(kaggle_cfg_dir)
-        env["KAGGLE_USERNAME"] = user
-        env["KAGGLE_KEY"] = key
+        chosen = None
+        if args.account is None:
+            chosen = accounts[count_kaggle_runs() % len(accounts)]
+        else:
+            for acc in accounts:
+                if str(acc["idx"]) == str(args.account):
+                    chosen = acc
+                    break
+            if chosen is None and not str(args.account).isdigit():
+                for acc in accounts:
+                    env_t, cfg_t = make_kaggle_env(tmp, acc)
+                    try:
+                        if resolve_username(acc, env_t, cfg_t) == args.account:
+                            chosen = acc
+                            break
+                    except SystemExit:
+                        continue
+            if chosen is None:
+                raise SystemExit(f"Không tìm thấy account '{args.account}' trong .env")
+        idx = chosen["idx"]
+
+        env, cfg_dir = make_kaggle_env(tmp, chosen)
+        user = resolve_username(chosen, env, cfg_dir)
+
+        config_path = Path(args.config)
+        if not config_path.is_absolute():
+            config_path = (ROOT / config_path).resolve()
+        cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        conf = cfg["CONFIGURATION"]
+        mode = "concat" if ("checkpoint_1" in conf or "type_1" in conf) else "single"
+        experiment = config_path.stem
+        run_id = args.run_id or f"{experiment}_{time.strftime('%Y%m%d-%H%M%S')}"
+        config_rel = str(config_path.relative_to(ROOT))
+        run_base = str(cfg.get("run_dir", "runs"))
+        gdrive_dir = str(cfg.get("gdrive_dir", "gdrive:runs")).rstrip("/")
+        data_ds = os.environ.get("KAGGLE_DATA_DATASET", "sullyvan2002/photometric-db-new")
+        slug = f"fr-{experiment}".lower().replace("_", "-")[:50]
+
+        rclone_conf = Path(
+            os.environ.get("RCLONE_CONFIG_PATH")
+            or (Path.home() / ".config" / "rclone" / "rclone.conf")
+        ).expanduser()
+        if not rclone_conf.is_file():
+            raise SystemExit(
+                f"Không tìm thấy rclone config: {rclone_conf}. "
+                "Cấu hình rclone hoặc set RCLONE_CONFIG_PATH trong .env"
+            )
+        rclone_b64 = base64.b64encode(rclone_conf.read_bytes()).decode("ascii")
 
         # 1. Code bundle -> Kaggle dataset fr-code
         zip_path = tmp / "fr_code.zip"
@@ -177,8 +249,6 @@ def main():
         # 2. Kernel entry: train rồi tự upload lên Drive bằng rclone
         kernel_dir = tmp / "kernel"
         kernel_dir.mkdir()
-        rclone_cfg_file = tmp / "rclone.conf"
-        # Lưu tạm chỉ để kernel decode; nội dung thật nhúng dưới dạng base64
         entry = f'''import base64, glob, json, os, shutil, subprocess, sys, zipfile
 
 os.chdir("/kaggle/working")
@@ -248,10 +318,9 @@ print("Uploaded to", dest)
 
         run(["kaggle", "kernels", "push", "-p", str(kernel_dir)], env=env)
 
-        python = sys.executable
         subprocess.run(
             [
-                python,
+                sys.executable,
                 str(ROOT / "scripts" / "record_run.py"),
                 "--run-id", run_id,
                 "--environment", "kaggle",
