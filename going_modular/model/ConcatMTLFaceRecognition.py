@@ -24,8 +24,16 @@ class ConcatMTLFaceRecognitionV3(torch.nn.Module):
         self.facial_hair_head = Linear(1536, 2)
         self.pose_head = Linear(1536, 2)
         self.spectacles_head = Linear(1536, 2)
-  
-        
+
+    def train(self, mode=True):
+        # Backbones thường được freeze; giữ chúng ở eval để không cập nhật BN stats.
+        super().train(mode)
+        if mode:
+            self.mtl_normalmap.eval()
+            self.mtl_albedo.eval()
+            self.mtl_depthmap.eval()
+        return self
+
     def forward(self, x):
         x_normalmap = x[:, 0, :, :, :]
         x_albedo = x[:, 1, :, :, :]
@@ -121,8 +129,15 @@ class ConcatMTLFaceRecognitionV2(torch.nn.Module):
         self.facial_hair_head = Linear(1024, 2)
         self.pose_head = Linear(1024, 2)
         self.spectacles_head = Linear(1024, 2)
-  
-        
+
+    def train(self, mode=True):
+        # Backbones thường được freeze; giữ chúng ở eval để không cập nhật BN stats.
+        super().train(mode)
+        if mode:
+            self.mtl_backbone1.eval()
+            self.mtl_backbone2.eval()
+        return self
+
     def forward(self, x):
         x_backbone1 = x[:, 0, :, :, :]
         x_backbone2 = x[:, 1, :, :, :]

@@ -36,6 +36,14 @@ def fit(
     writer = SummaryWriter(log_dir=log_dir)
     device = conf['device']
     open_set_kwargs = open_set_kwargs or {}
+
+    # Đảm bảo model và optimizer state cùng device (tránh lỗi khi resume).
+    model.to(device)
+    if hasattr(optimizer, "state"):
+        for state in optimizer.state.values():
+            for k, v in state.items():
+                if torch.is_tensor(v):
+                    state[k] = v.to(device)
     
     for epoch in range(start_epoch, conf['epochs']):
         
@@ -158,6 +166,9 @@ def fit(
             "fisher_ratio": test_centroid['fisher_ratio'],
             "eer": test_centroid['eer'],
             "verification_auc": test_centroid['verification_auc'],
+            "tar_at_far_1e-2": test_centroid.get('tar_at_far_1e-2'),
+            "tar_at_far_1e-3": test_centroid.get('tar_at_far_1e-3'),
+            "tar_at_far_1e-4": test_centroid.get('tar_at_far_1e-4'),
         }
 
 
@@ -169,17 +180,23 @@ def fit(
 
         process.display()
 
-        model_checkpoint(model, optimizer, epoch + 1)
+        model_checkpoint(
+            model, optimizer, epoch + 1,
+            metrics=test_metrics, scheduler=scheduler,
+        )
         if early_stopping:
             es_metric_map = {
                 'cosine_auc': test_id_cosine_auc,
                 'euclidean_auc': test_id_euclidean_auc,
-                'centroid_margin': test_centroid_margin,
-                'd_prime': test_centroid['d_prime'],
-                'fisher_ratio': test_centroid['fisher_ratio'],
-                'eer': test_centroid['eer'],
-                'verification_auc': test_centroid['verification_auc'],
-                'auc_gender': test_gender_auc,
+            'centroid_margin': test_centroid_margin,
+            'd_prime': test_centroid['d_prime'],
+            'fisher_ratio': test_centroid['fisher_ratio'],
+            'eer': test_centroid['eer'],
+            'verification_auc': test_centroid['verification_auc'],
+            'tar_at_far_1e-2': test_centroid.get('tar_at_far_1e-2'),
+            'tar_at_far_1e-3': test_centroid.get('tar_at_far_1e-3'),
+            'tar_at_far_1e-4': test_centroid.get('tar_at_far_1e-4'),
+            'auc_gender': test_gender_auc,
                 'auc_spectacles': test_spectacles_auc,
                 'auc_facial_hair': test_facial_hair_auc,
                 'auc_pose': test_pose_auc,
@@ -265,6 +282,14 @@ def train_epoch(
         ) = criterion(logits, y)
 
         total_loss.backward()
+
+        # Đảm bảo optimizer state cùng device với tham số trước khi step.
+        if hasattr(optimizer, "state"):
+            for state in optimizer.state.values():
+                for k, v in state.items():
+                    if torch.is_tensor(v) and v.device != torch.device(device):
+                        state[k] = v.to(device)
+
         optimizer.step()
 
         train_loss += total_loss.item()

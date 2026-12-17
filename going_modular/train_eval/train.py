@@ -36,6 +36,16 @@ def fit(
     writer = SummaryWriter(log_dir=log_dir)
     device = conf['device']
     open_set_kwargs = open_set_kwargs or {}
+
+    # Đảm bảo model và optimizer state cùng device.
+    # Khi resume, optimizer.load_state_dict có thể cast state về device của parameter
+    # lúc load (thường CPU), sau đó model.to(cuda) sẽ gây lỗi lệch device ở optimizer.step().
+    model.to(device)
+    if hasattr(optimizer, "state"):
+        for state in optimizer.state.values():
+            for k, v in state.items():
+                if torch.is_tensor(v):
+                    state[k] = v.to(device)
     
     for epoch in range(start_epoch, conf['epochs']):
         
@@ -210,7 +220,10 @@ def fit(
         )
 
         process.display()
-        model_checkpoint(model, optimizer, epoch + 1)
+        model_checkpoint(
+            model, optimizer, epoch + 1,
+            metrics=test_metrics, scheduler=scheduler,
+        )
         if early_stopping:
             es_metric_map = {
                 'cosine_auc': test_id_cosine_auc,
@@ -315,6 +328,15 @@ def train_epoch(
         ) = criterion(logits, y)
 
         total_loss.backward()
+
+        # Đảm bảo optimizer state cùng device với tham số trước khi step.
+        # Cần thiết khi resume checkpoint được load trên CPU rồi model chuyển sang CUDA.
+        if hasattr(optimizer, "state"):
+            for state in optimizer.state.values():
+                for k, v in state.items():
+                    if torch.is_tensor(v) and v.device != torch.device(device):
+                        state[k] = v.to(device)
+
         optimizer.step()
 
         train_loss += total_loss.item()
