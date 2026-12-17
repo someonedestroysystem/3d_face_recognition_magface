@@ -94,6 +94,26 @@ def run(cmd, env=None, check=True):
     return subprocess.run(cmd, check=check, env=env)
 
 
+def wait_dataset_ready(user, slug, env, timeout=600):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        res = subprocess.run(
+            ["kaggle", "datasets", "status", f"{user}/{slug}"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        out = (res.stdout + res.stderr).strip()
+        low = out.lower()
+        print(f"[dataset] {out}", flush=True)
+        if res.returncode == 0 and ("ready" in low or "complete" in low):
+            return
+        if "error" in low:
+            raise SystemExit(f"Dataset {user}/{slug} lỗi: {out}")
+        time.sleep(5)
+    raise SystemExit(f"Hết thời gian chờ dataset {user}/{slug} ready")
+
+
 def make_kaggle_env(tmp_root, account):
     cfg_dir = tmp_root / f"kaggle_cfg_{account['idx']}"
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -263,7 +283,7 @@ def main():
             run(["kaggle", "datasets", "version", "-p", str(code_ds), "-m", f"update {run_id}"], env=env)
         else:
             run(["kaggle", "datasets", "create", "-p", str(code_ds)], env=env)
-        time.sleep(5)
+        wait_dataset_ready(user, "fr-code", env)
 
         # 2. Kernel entry: train rồi tự upload lên Drive bằng rclone
         kernel_dir = tmp / "kernel"
@@ -271,11 +291,25 @@ def main():
         entry = f'''import base64, glob, json, os, shutil, subprocess, sys, zipfile
 
 os.chdir("/kaggle/working")
-zip_paths = glob.glob("/kaggle/input/**/fr_code.zip", recursive=True)
-if not zip_paths:
-    raise SystemExit("Không tìm thấy fr_code.zip trong /kaggle/input")
-with zipfile.ZipFile(zip_paths[0]) as zf:
-    zf.extractall(".")
+code_root = None
+for root, dirs, files in os.walk("/kaggle/input"):
+    if "going_modular" in dirs and "configs" in dirs:
+        code_root = root
+        break
+if code_root:
+    for name in os.listdir(code_root):
+        src = os.path.join(code_root, name)
+        dst = os.path.join("/kaggle/working", name)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+else:
+    zip_paths = glob.glob("/kaggle/input/**/fr_code.zip", recursive=True)
+    if not zip_paths:
+        raise SystemExit("Không tìm thấy code trong /kaggle/input")
+    with zipfile.ZipFile(zip_paths[0]) as zf:
+        zf.extractall(".")
 
 for module_name, package in (("yaml", "pyyaml"), ("OpenEXR", "openexr")):
     try:

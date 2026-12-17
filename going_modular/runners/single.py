@@ -96,6 +96,8 @@ def main():
     conf["experiment_dir"] = str(run_dir)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda":
+        print(f"[single] GPU: {torch.cuda.get_device_name(0)}")
     conf["device"] = device
     torch.manual_seed(seed)
     if torch.cuda.is_available():
