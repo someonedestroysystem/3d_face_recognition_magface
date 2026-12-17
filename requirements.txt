@@ -12,3 +12,4 @@ termcolor
 timm
 tensorboard
 openexr
+pyyaml

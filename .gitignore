@@ -14,3 +14,5 @@ minh_code
 **.pth**
 data*
 aireview.md
+.kilo/
+runs/
