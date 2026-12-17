@@ -4,70 +4,73 @@ Mục tiêu trước mắt: hoàn thiện project (tái lập thực nghiệm, d
 
 ---
 
-## Cải thiện 0 — Đơn giản hóa chạy thực nghiệm, cấu hình và theo dõi run
+## Cải thiện 0 — Chạy thực nghiệm bằng script, lưu run theo dataset, tự động hóa Kaggle/VM
 
-### Trả lời câu hỏi: có nên chuyển khỏi notebook không?
+### Nguyên tắc
 
-**Có, nên làm — nhưng ở mức đơn giản.** Hiện tại mỗi thực nghiệm là một notebook khai báo `CONFIGURATION`, sau đó tự copy kết quả vào `experiments/`. Cách này gây lặp code, khó so sánh và dễ lẫn file. Chỉ cần:
-- huấn luyện chạy bằng **1 lệnh Python** với file config;
-- kết quả (log, model, TensorBoard) **lưu ở máy nơi chạy**, không đưa lên GitHub;
-- một file metadata nhỏ cho biết run chạy ở đâu, đã download về chưa và thuộc dataset nào;
-- không cần Docker, không cần CI/CD phức tạp.
+- **Không thay đổi logic trong `going_modular/` hiện tại.** Mọi thứ mới nằm ngoài: `scripts/`, `configs/`, workflow GitHub Actions. Các wrapper chỉ import và gọi lại `going_modular` y như notebook, giữ nguyên hành vi huấn luyện/metrics.
+- Mỗi run ~0.5 GB nên **không commit log/model lên GitHub**; chỉ giữ file metadata nhỏ trong repo.
+- Cấu trúc đơn giản, ưu tiên tự động phần cần thiết; không thêm Docker hay hệ thống CI/CD phức tạp.
+- Mỗi dataset có thể cần dataloader riêng — **không ép chung một interface**. Chỉ cần thống nhất vị trí `configs/<dataset>/` và `runs/<dataset>/`.
 
-### 0.1. Cấu trúc tối giản đề xuất
+### 0.1. Cấu trúc thư mục
 
 ```text
 configs/
-  datasets/
-    photometric_db_new.yaml      # mô tả dataset: tên, root, các file split
-    # sau này thêm dataset khác: put_db.yaml, ...
-  single_albedo_iresnet18.yaml   # config thực nghiệm, trỏ tới dataset ở trên
-  single_normalmap_convnextv2.yaml
-  ...
-going_modular/
-  train.py / cli.py              # entrypoint chạy 1 run
-  config.py                      # đọc + kiểm tra config (YAML/dataclass)
-  runs.py                        # quét run, ghi/cập nhật manifest
-  ...
-runs/                            # gitignored — nơi chứa log/model thực tế
+  photometric_db_new/
+    single_albedo_iresnet18.yaml
+    single_normalmap_iresnet18.yaml
+    single_albedo_convnextv2.yaml
+    single_normalmap_convnextv2.yaml
+  dataset_khac/
+    exp_01.yaml
+runs/                                  # gitignored
   photometric_db_new/
     single_albedo_iresnet18_20261217-180000/
-      config.yaml                # snapshot config đã chạy
-      run.json                   # metadata nhỏ: origin, dataset, commit, downloaded
-      logs/ (TensorBoard)
+      config.yaml                      # snapshot config đã chạy
+      run.json                         # metadata nhỏ: origin, dataset, Drive link, trạng thái
+      logs/                            # TensorBoard
       checkpoints/
+  dataset_khac/
+    ...
 scripts/
-  run_kaggle.py                  # (tuỳ chọn) push kernel + tải output cho 1 account
-  run_ssh.sh                     # (tuỳ chọn) rsync + ssh cho server
-runs_manifest.csv                # file nhỏ, CÓ thể commit: index các run
+  train_from_config.py                 # đọc YAML, dựng lại đúng các bước trong notebook rồi gọi going_modular
+  upload_drive.py                      # nén run + upload Google Drive (dùng rclone/Drive API)
+  vm_run.sh                            # chạy trên VM, upload Drive, xóa run khỏi VM
+  kaggle_run.py                        # (hoặc dùng trực tiếp kaggle CLI trong workflow) push kernel, chờ, tải output
+.github/workflows/
+  kaggle_on_dev.yml                    # trigger khi có merge request vào nhánh dev
+runs_manifest.csv                      # file nhỏ, có thể commit: index toàn bộ run
 ```
 
-### 0.2. Config và hỗ trợ nhiều dataset về sau
+### 0.2. Config: gắn với dataset, cho phép dataloader riêng
 
-- Tách config dataset khỏi config thực nghiệm:
-  - `configs/datasets/<dataset>.yaml`: `name`, `root`, `splits` (train/test/probe/gallery), đường dẫn CSV/ảnh.
-  - Config thực nghiệm tham chiếu `dataset: photometric_db_new`, có thể override tham số.
-- Dataloader đọc đường dẫn từ config, không hardcode `Photometric_DB_New`; khi thêm dataset mới chỉ cần thêm 1 file YAML và chuẩn hoá CSV đầu vào (giữ cột `id`, `session`, nhãn; ảnh theo layout `root/id/session/...`).
-- Mỗi run lưu trong `runs/<dataset_name>/<exp>_<timestamp>/`, nên log/model của các dataset nằm tách biệt.
-- Config lưu kèm: `run.json` ghi `dataset`, `git_commit`, `config_hash`, `seed`, `host`, `started_at`, biến thể config. Nhờ vậy sau này nhiều dataset vẫn truy vết được.
+- Config experiment đặt trong `configs/<dataset>/<experiment>.yaml`; tự khai báo:
+  ```yaml
+  dataset: photometric_db_new
+  dataset_dir: Photometric_DB_New
+  dataset_loader: scripts.loaders.photometric_db_new:create_dataloaders
+  data_type: albedo
+  backbone: miresnet18
+  epochs: 159
+  batch_size: 64
+  base_lr: 1e-4
+  loss_weights: {...}
+  seed: 42
+  ```
+- `dataset_loader` là `module:function` (hoặc class) do từng dataset tự cung cấp; hàm này trả về `train_dataloader, test_dataloader, probe_dataloader, gallery_dataloader` đúng như code hiện tại đang dùng. Dataset mới chỉ cần thêm loader riêng (nếu cần) + file YAML, không sửa dataset khác.
+- Không bắt buộc mọi dataset chung một cấu trúc CSV/ảnh; chỉ cần loader trả về đúng dữ liệu cho `fit(...)`.
+- `runs/` có thư mục con theo dataset: `runs/<dataset>/<experiment>_<timestamp>/`.
+- `train_from_config.py`:
+  1. đọc YAML, kiểm tra field bắt buộc;
+  2. gọi `dataset_loader` + khởi tạo model/loss/optimizer/scheduler/checkpoint đúng như notebook hiện tại;
+  3. gọi `going_modular.train_eval.train.fit` không sửa code bên trong;
+  4. ghi `run.json`, snapshot `config.yaml`, log/checkpoint vào thư mục run.
+- Không cần refactor `going_modular`; nếu sau này thêm pose 6DRepNet / multi-GPU (Cải thiện 1, 2) mới sửa trực tiếp phần liên quan.
 
-### 0.3. Luồng chạy đơn giản
+### 0.3. Metadata run và manifest
 
-```bash
-# Local (1 GPU)
-python -m going_modular train --config configs/single_albedo_iresnet18.yaml
-
-# Server SSH (chạy trên server, kết quả lưu tại server)
-./scripts/run_ssh.sh host /path/project configs/single_albedo_iresnet18.yaml
-
-# Kaggle (mỗi lần dùng 1 account; kết quả nằm ở kernel/output)
-python scripts/run_kaggle.py --account acc1 --config configs/single_albedo_iresnet18.yaml
-```
-
-- `train.py` tự tạo thư mục run, lưu `config.yaml`, log, checkpoint **tại máy đang chạy** (local/server/Kaggle), ghi `run.json`.
-- Chỉ cần **1 file metadata nhỏ** cho mỗi run (`run.json`) + 1 bảng tổng hợp `runs_manifest.csv`. Không upload log/model lên GitHub (đã ignore `runs/`, `**logs**`, `**.pth**`).
-
-Nội dung tối thiểu của `run.json`:
+`run.json` (nhỏ, luôn nằm trong thư mục run và có thể gửi kèm khi sync):
 
 ```json
 {
@@ -77,10 +80,16 @@ Nội dung tối thiểu của `run.json`:
   "git_commit": "c45749c",
   "seed": 42,
   "origin": {
-    "kind": "kaggle",
-    "account": "acc1",
-    "kernel_slug": "acc1/single-albedo-iresnet18",
-    "remote_path": "/kaggle/working/..."
+    "kind": "local | vm | kaggle | github_actions",
+    "host_or_account": "may-ca-nhan | user@vm | acc1 | gha-run-123",
+    "ref": "đường dẫn server | kaggle kernel slug | workflow run URL"
+  },
+  "storage": {
+    "type": "local | google_drive",
+    "drive_path": "runs/photometric_db_new/single_albedo_iresnet18_20261217-180000.tar.gz",
+    "drive_link": "...",
+    "uploaded": true,
+    "uploaded_at": "2026-12-17T18:00:00+07:00"
   },
   "artifacts": {
     "downloaded": false,
@@ -90,31 +99,62 @@ Nội dung tối thiểu của `run.json`:
 }
 ```
 
-Và `runs_manifest.csv` (file nhỏ, có thể commit) có các cột:
+`runs_manifest.csv` — 1 dòng/run, dùng để biết run ở đâu, đã upload/download chưa (có thể commit vì rất nhỏ):
 
 ```text
-run_id,dataset,experiment,origin_kind,origin_detail,remote_ref,downloaded,downloaded_at,local_path
+run_id,dataset,experiment,origin_kind,origin_detail,remote_ref,storage_type,drive_path,uploaded,downloaded,downloaded_at,local_path
 ```
 
-- **Quy trình download**: xem `runs_manifest.csv` biết run nằm ở đâu (`origin_kind=local/ssh/kaggle`, `origin_detail` là host/account, `remote_ref` là hash?/kernel slug/đường dẫn server) → tải output từ Kaggle (`kaggle kernels output ...`) hoặc `scp/rsync` từ server về `runs/<dataset>/<run_id>/` → chạy lệnh đánh dấu:
-  ```bash
-  python -m going_modular runs mark-downloaded <run_id> --local-path runs/...
-  ```
-  Lệnh này cập nhật `run.json` + `runs_manifest.csv` (`downloaded=true`, `downloaded_at`, `local_path`).
-- `python -m going_modular runs sync` quét các `run.json` đã có trong `runs/` để dựng lại/cập nhật manifest, khỏi phải sửa tay CSV.
-- Chạy nhiều account Kaggle: `run_kaggle.py --account <name>` đọc token riêng (ví dụ `~/.kaggle/accounts/<name>/kaggle.json`, không commit); ghi account + kernel slug vào `origin` để biết run thuộc account nào. Không cần scheduler/quota phức tạp lúc này.
+- `python scripts/runs.py sync`: quét các `run.json` trong `runs/` để cập nhật manifest.
+- `python scripts/runs.py mark-downloaded <run_id> --local-path ...`: đánh dấu đã tải từ Drive/remote về máy.
+- Với run local: `storage.type=local`, `uploaded=false`, không cần Drive.
 
-### 0.4. CI/CD — giữ tối thiểu
+### 0.4. Ba môi trường chạy
 
-- **Không cần Docker, không cần CD tự động.**
-- (Tuỳ chọn) 1 workflow CI đơn giản chạy `pytest` smoke test + `ruff` khi push/PR nếu muốn; không tự động deploy hay train.
-- Ưu tiên viết **smoke test nhỏ** chạy nhanh trên CPU (vài batch dữ liệu giả) để kiểm tra refactor không làm vỡ training/metrics; có thể chạy bằng tay trước khi push, chưa cần GitHub Actions.
+**Local (máy bạn)** — lưu run tại máy, không upload Drive:
 
-**Tiêu chí hoàn thành**:
-- Chạy 1 thực nghiệm bằng 1 lệnh từ config; không cần notebook.
-- 4 thực nghiệm single tái lập được bằng config và cho kết quả tương đương bản trong `readme.md`.
-- Log/model nằm ở `runs/` local (hoặc máy remote), không bị commit; `runs_manifest.csv` chỉ rõ origin và trạng thái download.
-- Thêm dataset mới = thêm 1 file `configs/datasets/<name>.yaml`, không sửa code training.
+```bash
+python scripts/train_from_config.py --config configs/photometric_db_new/single_albedo_iresnet18.yaml
+```
+
+- Kết quả nằm ở `runs/<dataset>/<run_id>/`; `run.json` ghi `origin.kind=local`, `storage.type=local`.
+
+**VM/server dùng chung** — train xong upload Drive rồi xóa sạch khỏi VM:
+
+```bash
+./scripts/vm_run.sh <vm_host> configs/photometric_db_new/single_albedo_iresnet18.yaml
+```
+
+1. Sync/clone code + config lên VM, dùng thư mục làm việc riêng (ví dụ `/scratch/$USER/<run_id>/`).
+2. Chạy `train_from_config.py`; log/checkpoint nằm trong workdir.
+3. Khi train xong thành công: nén run (ví dụ `tar -czf <run_id>.tar.gz` hoặc `zstd`), upload lên Google Drive đúng cây `runs/<dataset>/<run_id>/` bằng `scripts/upload_drive.py` (rclone/Drive API, credentials để ngoài repo, `chmod 600`).
+4. Kiểm tra upload thành công → ghi `run.json` (`storage.type=google_drive`, `drive_path`, `uploaded=true`) → **xóa toàn bộ workdir/run khỏi VM** (`rm -rf ...`) và các file tạm để tránh chiếm dung lượng chung.
+5. Nếu upload thất bại: giữ lại workdir trên VM để retry, thoát với lỗi rõ ràng. Không xóa trước khi xác nhận upload.
+6. Ghi/cập nhật `runs_manifest.csv` để lần sau biết run nằm trên Drive; muốn tải về thì tải theo `drive_path` và đánh dấu `downloaded=true`.
+
+**Kaggle qua GitHub Actions** — mỗi merge request vào `dev` tự chạy:
+
+- Workflow `.github/workflows/kaggle_on_dev.yml`:
+  - trigger: `pull_request` nhắm vào nhánh `dev` (có thể thêm `push` sau merge nếu muốn);
+  - checkout repo, cài Python + `kaggle` CLI (dùng cache nếu tiện);
+  - xác thực Kaggle bằng GitHub Secrets theo account (ví dụ `KAGGLE_USERNAME_ACC1`, `KAGGLE_KEY_ACC1`; mỗi account 1 bộ secret, không commit token);
+  - đọc config experiment (mặc định 1 config trong PR hoặc danh sách cấu hình trong workflow), sinh `kernel-metadata.json` và push kernel lên Kaggle; kernel chạy `scripts/train_from_config.py` với dataset source có sẵn;
+  - poll `kaggle kernels status` đến khi xong (có timeout);
+  - tải output bằng `kaggle kernels output` (log/checkpoint/`run.json`);
+  - upload archive run lên Google Drive bằng service account (secret `GDRIVE_SERVICE_ACCOUNT_JSON` + `GDRIVE_FOLDER_ID`; rclone hoặc Google Drive API) vào `runs/<dataset>/<run_id>/`;
+  - cập nhật `runs_manifest.csv` (origin `github_actions`, account Kaggle, workflow run URL, drive path) và lưu nhỏ `run.json`/manifest làm artifact/commit nếu cần;
+  - không upload log/model lên GitHub (chỉ nằm trên Kaggle output/Drive).
+- Multiple Kaggle accounts về sau: thêm bộ secret cho từng account và chọn account bằng input/matrix; `run.json` ghi rõ account đã dùng.
+- Giới hạn thực tế: runner GitHub free có timeout; nếu train dài, cân nhắc chỉ submit + poll trong giới hạn hoặc chuyển bước tải/upload sang workflow `schedule`/job riêng (giữ đơn giản trước).
+
+### 0.5. Tiêu chí hoàn thành cải thiện 0
+
+- Chạy 1 thực nghiệm bằng 1 lệnh từ YAML (`scripts/train_from_config.py`), không cần notebook; `going_modular/` không bị đổi logic.
+- 4 thực nghiệm single tái lập được từ config, kết quả nằm đúng `runs/photometric_db_new/...`, tương đương bản trong `readme.md`.
+- Thêm dataset mới: tạo `configs/<dataset>/` + loader riêng (nếu cần) + `runs/<dataset>/`; không ảnh hưởng dataset cũ.
+- Local: run ở local, không lên Drive. VM: upload Drive thành công rồi xóa sạch workdir trên VM. Kaggle: PR vào `dev` tự chạy và upload Drive.
+- `runs_manifest.csv` cho biết location, Drive path, trạng thái upload/download của từng run.
+- Không có log/model 0.5 GB nào bị commit lên GitHub.
 
 ---
 
@@ -207,8 +247,6 @@ run_id,dataset,experiment,origin_kind,origin_detail,remote_ref,downloaded,downlo
 
 ## Thứ tự thực hiện đề xuất
 
-1. **Cải thiện 0**: config dataset + config thực nghiệm + CLI tối giản + run metadata/manifest; tái lập baseline 4 thực nghiệm (nền cho mọi thứ).
+1. **Cải thiện 0**: script chạy từ config + `runs/<dataset>/` + metadata/manifest + upload Drive cho VM/Kaggle; tái lập baseline 4 thực nghiệm (nền cho mọi thứ, không đổi logic `going_modular`).
 2. **Cải thiện 2**: multi-GPU + hiệu năng (làm sau khi pipeline CLI ổn định; cũng giúp chạy baseline nhanh hơn).
 3. **Cải thiện 1**: baseline pose 2-class (khóa kết quả) → 6DRepNet regression (và ablation binned) → so sánh ID + pose metrics.
-
-Mỗi bước nên có commit nhỏ, kết quả ghi vào `runs/` (local/remote), cập nhật `runs_manifest.csv` và bảng trong `readme.md`.
