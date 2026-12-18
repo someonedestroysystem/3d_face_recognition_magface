@@ -332,6 +332,9 @@ def main():
         else:
             run(["kaggle", "datasets", "create", "-p", str(code_ds)], env=env)
         wait_dataset_ready(user, "fr-code", env)
+        if "/" in data_ds:
+            data_owner, data_slug = data_ds.split("/", 1)
+            wait_dataset_ready(data_owner, data_slug, env)
 
         # 2. Kernel entry: train rồi tự upload lên Drive bằng rclone
         kernel_dir = tmp / "kernel"
