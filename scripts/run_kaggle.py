@@ -113,40 +113,6 @@ def get_gpu_remaining_hours(env):
     raise RuntimeError("Không đọc được GPU quota")
 
 
-def wait_dataset_ready(user, slug, env, timeout=600):
-    ref = f"{user}/{slug}"
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        res = subprocess.run(
-            ["kaggle", "datasets", "status", ref],
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-        out = (res.stdout + res.stderr).strip()
-        low = out.lower()
-        print(f"[dataset] {out}", flush=True)
-        if res.returncode == 0 and ("ready" in low or "complete" in low):
-            return
-        if "not found" in low or "404" in low:
-            # Dataset public/không phải owner: status API có thể 404, dùng files để kiểm tra
-            chk = subprocess.run(
-                ["kaggle", "datasets", "files", ref, "--page-size", "1"],
-                capture_output=True,
-                text=True,
-                env=env,
-            )
-            if chk.returncode == 0:
-                print(f"[dataset] {ref} sẵn sàng (kiểm tra bằng datasets files)", flush=True)
-                return
-            print(f"[warn] Không kiểm tra được trạng thái {ref}, tiếp tục.", flush=True)
-            return
-        if "error" in low:
-            raise SystemExit(f"Dataset {ref} lỗi: {out}")
-        time.sleep(5)
-    raise SystemExit(f"Hết thời gian chờ dataset {ref} ready")
-
-
 def make_kaggle_env(tmp_root, account):
     cfg_dir = tmp_root / f"kaggle_cfg_{account['idx']}"
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -385,10 +351,7 @@ def main():
             run(["kaggle", "datasets", "version", "-p", str(code_ds), "-m", f"update {run_id}"], env=env)
         else:
             run(["kaggle", "datasets", "create", "-p", str(code_ds)], env=env)
-        wait_dataset_ready(user, "fr-code", env)
-        if "/" in data_ds:
-            data_owner, data_slug = data_ds.split("/", 1)
-            wait_dataset_ready(data_owner, data_slug, env)
+        time.sleep(5)
 
         # 2. Kernel entry: train rồi tự upload lên Drive bằng rclone
         kernel_dir = tmp / "kernel"
