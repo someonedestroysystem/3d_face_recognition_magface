@@ -294,7 +294,10 @@ def fit(
                 writer.add_scalar(f'OpenSet/{key}', testue, global_step=conf['epochs'])
 
     writer.close()
-    return open_set_results
+    return {
+        "centroid_final": final_centroid,
+        "open_set": open_set_results,
+    }
  
     
 def train_epoch(

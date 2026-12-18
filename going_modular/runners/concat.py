@@ -19,6 +19,17 @@ def now_iso():
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _json_default(value):
+    if hasattr(value, "item"):
+        try:
+            return value.item()
+        except Exception:
+            pass
+    if isinstance(value, (set, tuple)):
+        return list(value)
+    return str(value)
+
+
 def resolve_path(path, environment=None):
     p = Path(str(path)).expanduser()
     if p.is_absolute():
@@ -192,7 +203,7 @@ def main():
     )
     print(f"[concat] env={environment} run_dir={run_dir} device={device}")
 
-    open_set_results = fit(
+    final_results = fit(
         conf=conf,
         start_epoch=0,
         model=model,
@@ -208,9 +219,10 @@ def main():
         open_set_kwargs={"n_boot": 1000, "seed": seed},
         val_dataloader=val_dataloader,
     )
-    if open_set_results is not None:
-        (run_dir / "open_set_results.json").write_text(
-            json.dumps(open_set_results, indent=2, default=str), encoding="utf-8"
+    if final_results is not None:
+        (run_dir / "final_metrics.json").write_text(
+            json.dumps(final_results, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
         )
 
     info["finished_at"] = now_iso()
