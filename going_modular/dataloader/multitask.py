@@ -17,7 +17,7 @@ random.seed(seed)
 
 # Dataset chỉ có 2 split chính: train và test.
 # probe/gallery là 2 subset của test, dùng cho đánh giá open-set.
-VALID_SPLITS = ['train', 'test', 'probe', 'gallery']
+VALID_SPLITS = ['train', 'val', 'test', 'probe', 'gallery']
 
 
 def resolve_metadata_path(dataset_dir, split):
@@ -437,6 +437,26 @@ def create_concatv3_multitask_dataloader(config, train_transform, test_transform
         num_workers=config['num_workers'],
     )
     return train_dataloader, test_dataloader
+
+
+def create_val_dataloader(config, transform, concat=False):
+    """Tạo validation dataloader cho single hoặc concat (không shuffle, không augmentation)."""
+    if concat:
+        val_data = ConcatCustomPhotometricDatasetV2(
+            config['dataset_dir'], 'val',
+            config['type_1'], config['type_2'], transform,
+        )
+    else:
+        val_data = CustomPhotometricDataset(
+            config['dataset_dir'], 'val', transform, config['type']
+        )
+    batch_size = config.get('eval_batch_size', 64)
+    return DataLoader(
+        val_data,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=config['num_workers'],
+    )
 
 
 def create_probe_gallery_dataloaders(config, transform, concat=False):

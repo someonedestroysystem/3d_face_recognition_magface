@@ -35,7 +35,7 @@ class ProgressMeter(object):
         ]
 
         # Tạo bảng hiển thị từ các metric
-        headers = ["Metric", "Train", "Test"]
+        headers = ["Metric", "Train", "Val"]
         rows = []
 
         # Sắp xếp các metrics theo order loss trước auc
@@ -80,7 +80,7 @@ class ConcatProgressMeter(object):
         ]
 
         # Tạo bảng hiển thị từ các metric
-        headers = ["Metric", "Train", "Test"]
+        headers = ["Metric", "Train", "Val"]
         rows = []
 
         # Sắp xếp các metrics theo order loss trước auc

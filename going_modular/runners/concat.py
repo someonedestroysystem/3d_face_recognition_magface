@@ -56,6 +56,7 @@ def main():
     from going_modular.dataloader.multitask import (
         create_concatv2_multitask_dataloader,
         create_probe_gallery_dataloaders,
+        create_val_dataloader,
     )
     from going_modular.loss.ConcatMultiTaskLoss import ConcatMultiTaskLoss
     from going_modular.model.ConcatMTLFaceRecognition import ConcatMTLFaceRecognitionV2
@@ -131,6 +132,7 @@ def main():
     train_dataloader, test_dataloader = create_concatv2_multitask_dataloader(
         conf, train_transform, test_transform
     )
+    val_dataloader = create_val_dataloader(conf, test_transform, concat=True)
     probe_dataloader, gallery_dataloader = create_probe_gallery_dataloaders(
         conf, test_transform, concat=True
     )
@@ -204,6 +206,7 @@ def main():
         probe_dataloader=probe_dataloader,
         gallery_dataloader=gallery_dataloader,
         open_set_kwargs={"n_boot": 1000, "seed": seed},
+        val_dataloader=val_dataloader,
     )
     if open_set_results is not None:
         (run_dir / "open_set_results.json").write_text(

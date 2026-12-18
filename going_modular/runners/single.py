@@ -57,6 +57,7 @@ def main():
     from going_modular.dataloader.multitask import (
         create_multitask_dataloader,
         create_probe_gallery_dataloaders,
+        create_val_dataloader,
     )
     from going_modular.loss.MultiTaskLoss import MultiTaskLoss
     from going_modular.model.MTLFaceRecognition import MTLFaceRecognition
@@ -120,6 +121,7 @@ def main():
     train_dataloader, test_dataloader = create_multitask_dataloader(
         conf, train_transform, test_transform
     )
+    val_dataloader = create_val_dataloader(conf, test_transform, concat=False)
     probe_dataloader, gallery_dataloader = create_probe_gallery_dataloaders(conf, test_transform)
 
     model = MTLFaceRecognition(conf["backbone"], conf["num_classes"])
@@ -162,6 +164,7 @@ def main():
         probe_dataloader=probe_dataloader,
         gallery_dataloader=gallery_dataloader,
         open_set_kwargs={"n_boot": 1000, "seed": seed},
+        val_dataloader=val_dataloader,
     )
     if open_set_results is not None:
         (run_dir / "open_set_results.json").write_text(
