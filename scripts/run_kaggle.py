@@ -54,11 +54,11 @@ def load_accounts():
     """
     accounts = {}
     for key, value in os.environ.items():
-        m = re.match(r"^KAGGLE_?(\d+)_(TOKEN|USERNAME|KEY)$", key)
+        m = re.match(r"^KAGGLE_?(\d+)_(TOKEN|USERNAME|KEY|LABEL)$", key)
         if m:
             idx, field = int(m.group(1)), m.group(2).lower()
         else:
-            m = re.match(r"^KAGGLE_(TOKEN|USERNAME|KEY)_(\d+)$", key)
+            m = re.match(r"^KAGGLE_(TOKEN|USERNAME|KEY|LABEL)_(\d+)$", key)
             if not m:
                 continue
             field, idx = m.group(1).lower(), int(m.group(2))
@@ -74,6 +74,7 @@ def load_accounts():
                     "token": acc.get("token"),
                     "username": acc.get("username"),
                     "key": acc.get("key"),
+                    "label": acc.get("label", ""),
                 }
             )
     return result
@@ -113,10 +114,11 @@ def get_gpu_remaining_hours(env):
 
 
 def wait_dataset_ready(user, slug, env, timeout=600):
+    ref = f"{user}/{slug}"
     deadline = time.time() + timeout
     while time.time() < deadline:
         res = subprocess.run(
-            ["kaggle", "datasets", "status", f"{user}/{slug}"],
+            ["kaggle", "datasets", "status", ref],
             capture_output=True,
             text=True,
             env=env,
@@ -126,10 +128,23 @@ def wait_dataset_ready(user, slug, env, timeout=600):
         print(f"[dataset] {out}", flush=True)
         if res.returncode == 0 and ("ready" in low or "complete" in low):
             return
+        if "not found" in low or "404" in low:
+            # Dataset public/không phải owner: status API có thể 404, dùng files để kiểm tra
+            chk = subprocess.run(
+                ["kaggle", "datasets", "files", ref, "--page-size", "1"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            if chk.returncode == 0:
+                print(f"[dataset] {ref} sẵn sàng (kiểm tra bằng datasets files)", flush=True)
+                return
+            print(f"[warn] Không kiểm tra được trạng thái {ref}, tiếp tục.", flush=True)
+            return
         if "error" in low:
-            raise SystemExit(f"Dataset {user}/{slug} lỗi: {out}")
+            raise SystemExit(f"Dataset {ref} lỗi: {out}")
         time.sleep(5)
-    raise SystemExit(f"Hết thời gian chờ dataset {user}/{slug} ready")
+    raise SystemExit(f"Hết thời gian chờ dataset {ref} ready")
 
 
 def make_kaggle_env(tmp_root, account):
@@ -208,9 +223,10 @@ def resolve_username(account, env, cfg_dir):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", required=True)
+    parser.add_argument("--config", default=None)
     parser.add_argument("--account", default=None, help="Số thứ tự (1..5) hoặc username trong .env")
     parser.add_argument("--run-id", default=None)
+    parser.add_argument("--list-accounts", action="store_true", help="Liệt kê account/token -> username + GPU quota")
     args = parser.parse_args()
 
     load_env(ENV_FILE)
@@ -221,7 +237,24 @@ def main():
             "(lấy token tại https://www.kaggle.com/settings/api)"
         )
 
+    if args.list_accounts:
+        with tempfile.TemporaryDirectory(prefix="kaggle_list_") as td:
+            for acc in accounts:
+                env_t, cfg_t = make_kaggle_env(Path(td), acc)
+                try:
+                    user = resolve_username(acc, env_t, cfg_t)
+                    remaining = get_gpu_remaining_hours(env_t)
+                    label = acc.get("label") or "-"
+                    print(f"#{acc['idx']} | username={user} | label={label} | GPU còn {remaining:.2f}h")
+                except Exception as exc:
+                    print(f"#{acc['idx']} | lỗi: {exc}")
+        return
+
+    if not args.config:
+        raise SystemExit("Thiếu --config (hoặc dùng --list-accounts)")
+
     tmp = Path(tempfile.mkdtemp(prefix="kaggle_run_"))
+    record_status = None
     try:
         threshold = float(os.environ.get("MIN_KAGGLE_GPU_HOURS", "1.5") or 1.5)
 
@@ -276,6 +309,9 @@ def main():
             )
         idx = chosen["idx"]
         user = resolve_username(chosen, env, cfg_dir)
+        label = chosen.get("label") or ""
+        account_display = f"{user} ({label})" if label else user
+        print(f"[kaggle] Dùng account #{idx}: username={user}" + (f" | label={label}" if label else ""), flush=True)
 
         config_path = Path(args.config)
         if not config_path.is_absolute():
@@ -290,6 +326,24 @@ def main():
         gdrive_dir = str(cfg.get("gdrive_dir", "gdrive:runs")).rstrip("/")
         data_ds = os.environ.get("KAGGLE_DATA_DATASET", "sullyvan2002/photometric-db-new")
         slug = f"fr-{experiment}".lower().replace("_", "-")[:50]
+
+        def record_status(status):
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "record_run.py"),
+                    "--run-id", run_id,
+                    "--environment", "kaggle",
+                    "--account-or-host", account_display,
+                    "--config", args.config,
+                    "--run-location", f"kaggle:{user}/{slug}",
+                    "--drive-location", f"{gdrive_dir}/{run_id}.tar.gz",
+                    "--status", status,
+                ],
+                check=False,
+            )
+
+        record_status("preparing")
 
         rclone_conf = Path(
             os.environ.get("RCLONE_CONFIG_PATH")
@@ -426,23 +480,18 @@ print("Uploaded to", dest)
 
         run(["kaggle", "kernels", "push", "-p", str(kernel_dir)], env=env)
 
-        subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "scripts" / "record_run.py"),
-                "--run-id", run_id,
-                "--environment", "kaggle",
-                "--account-or-host", user,
-                "--config", args.config,
-                "--run-location", f"kaggle:{user}/{slug}",
-                "--drive-location", f"{gdrive_dir}/{run_id}.tar.gz",
-                "--status", "pushed",
-            ],
-            check=True,
-        )
-        print(f"[kaggle] Đã push kernel {user}/{slug} (account #{idx}). Có thể tắt máy.")
+        record_status("pushed")
+        print(f"[kaggle] Đã push kernel {user}/{slug} (account #{idx}: {account_display}). Có thể tắt máy.")
+        print(f"[kaggle] Link: https://www.kaggle.com/code/{user}/{slug}")
         print(f"[kaggle] Kernel sẽ tự upload lên Drive: {gdrive_dir}/{run_id}.tar.gz")
         print(f"[kaggle] Nhớ ghi vào: {SUMMARY}")
+    except Exception as exc:
+        if record_status is not None:
+            try:
+                record_status(f"failed: {str(exc)[:100]}")
+            except Exception:
+                pass
+        raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
