@@ -101,14 +101,15 @@ elif [ -d "\$HOME/.conda/envs/torch" ] && [ -f '$REMOTE_CONDA_SH' ]; then
   source '$REMOTE_CONDA_SH' && conda activate torch
 fi
 
-RUN_DIR='$RUN_BASE/$RUN_ID'
-LOG='$RUN_BASE/$RUN_ID.log'
-DL_DIR='_datasets/$RUN_ID'
-CFG_DIR='_kaggle_cfg/$RUN_ID'
-mkdir -p '$RUN_BASE' "\$DL_DIR" "\$CFG_DIR"
+ROOT='$REMOTE_ROOT'
+RUN_DIR="\$ROOT/$RUN_BASE/$RUN_ID"
+LOG="\$ROOT/$RUN_BASE/$RUN_ID.log"
+DL_DIR="\$ROOT/_datasets/$RUN_ID"
+CFG_DIR="\$ROOT/_kaggle_cfg/$RUN_ID"
+mkdir -p "\$ROOT/$RUN_BASE" "\$DL_DIR" "\$CFG_DIR"
 export KAGGLE_CONFIG_DIR="\$CFG_DIR"
 cleanup() {
-  rm -rf "\$DL_DIR" "\$CFG_DIR"
+  rm -rf "\$DL_DIR" "\$CFG_DIR" || true
 }
 trap cleanup EXIT
 
@@ -124,11 +125,12 @@ if ! (
 fi
 
 cp "\$LOG" "\$RUN_DIR/train.log"
-ARCHIVE='$RUN_BASE/$RUN_ID.tar.gz'
-tar -czf "\$ARCHIVE" -C '$RUN_BASE' '$RUN_ID'
+ARCHIVE="\$ROOT/$RUN_BASE/$RUN_ID.tar.gz"
+tar -czf "\$ARCHIVE" -C "\$ROOT/$RUN_BASE" '$RUN_ID'
 '$REMOTE_RCLONE' copyto "\$ARCHIVE" '$GDRIVE/$RUN_ID.tar.gz'
-rm -rf "\$RUN_DIR"
-rm -f "\$ARCHIVE" "\$LOG" '$REMOTE_ROOT/_run_$RUN_ID.sh' '$REMOTE_ROOT/_run_$RUN_ID.out'
+
+# Xóa sạch toàn bộ nội dung thư mục làm việc trên server (để lại thư mục rỗng)
+find "\$ROOT" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 EOF
 
 scp "$REMOTE_SCRIPT" "$VM_HOST:$REMOTE_ROOT/_run_$RUN_ID.sh" >/dev/null
