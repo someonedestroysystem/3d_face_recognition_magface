@@ -13,10 +13,12 @@ def _new_attr_store():
         "preds": {a: [] for a in ATTR_NAMES},
         "probs": {a: [] for a in ATTR_NAMES},
         "true": {a: [] for a in ATTR_NAMES},
+        "pose_reg_pred": [],
+        "pose_reg_true": [],
     }
 
 
-def _collect_attrs(result, y, store):
+def _collect_attrs(result, y, store, pose_scale=1.0):
     (
         x_id,
         x_gender,
@@ -25,24 +27,22 @@ def _collect_attrs(result, y, store):
         x_facial_hair,
         x_spectacles,
     ) = result
-    id_ = y[:, 0].detach().cpu()
+    id_ = y[:, 0].detach().cpu().long()
     store["embeddings"].append((id_, x_id.detach()))
 
     label_map = {
         "gender": y[:, 1],
         "spectacles": y[:, 2],
         "facial_hair": y[:, 3],
-        "pose": y[:, 4],
         "emotion": y[:, 5],
     }
     logits_map = {
         "gender": x_gender,
         "spectacles": x_spectacles,
         "facial_hair": x_facial_hair,
-        "pose": x_pose,
         "emotion": x_emotion,
     }
-    for attr in ATTR_NAMES:
+    for attr in ("gender", "spectacles", "facial_hair", "emotion"):
         y_attr = label_map[attr].to(torch.long)
         probs = torch.softmax(logits_map[attr], dim=1)
         store["probs"][attr].append(probs.detach().cpu().numpy())
@@ -52,6 +52,31 @@ def _collect_attrs(result, y, store):
             (predicted == y_attr).int().detach().cpu().numpy()
         )
         store["preds"][attr].append(
+            torch.gather(probs, 1, y_attr.unsqueeze(1))
+            .squeeze(1)
+            .detach()
+            .cpu()
+            .numpy()
+        )
+
+    if x_pose.dim() == 2 and x_pose.shape[1] == 3:
+        pred_deg = x_pose.detach().float().cpu().numpy() * float(pose_scale)
+        if y.shape[1] >= 9:
+            true_deg = y[:, 6:9].detach().float().cpu().numpy()
+        else:
+            true_deg = np.zeros_like(pred_deg, dtype=np.float32)
+        store["pose_reg_pred"].append(pred_deg)
+        store["pose_reg_true"].append(true_deg)
+    else:
+        y_attr = y[:, 4].to(torch.long)
+        probs = torch.softmax(x_pose, dim=1)
+        store["probs"]["pose"].append(probs.detach().cpu().numpy())
+        store["true"]["pose"].append(y_attr.detach().cpu().numpy())
+        predicted = probs.argmax(dim=1)
+        store["labels"]["pose"].append(
+            (predicted == y_attr).int().detach().cpu().numpy()
+        )
+        store["preds"]["pose"].append(
             torch.gather(probs, 1, y_attr.unsqueeze(1))
             .squeeze(1)
             .detach()
@@ -94,6 +119,18 @@ def finalize_eval_data(store, device):
             np.concatenate(true_attr[attr], axis=0) if true_attr[attr] else np.empty(0)
         )
     n_local = int(local_ids.numel())
+    local_pose_pred = (
+        np.concatenate(store["pose_reg_pred"], axis=0)
+        if store["pose_reg_pred"]
+        else np.empty((0, 3), dtype=np.float32)
+    )
+    local_pose_true = (
+        np.concatenate(store["pose_reg_true"], axis=0)
+        if store["pose_reg_true"]
+        else np.empty((0, 3), dtype=np.float32)
+    )
+    local_attrs["pose_reg_pred"] = local_pose_pred
+    local_attrs["pose_reg_true"] = local_pose_true
 
     if not is_distributed():
         return {
@@ -111,6 +148,8 @@ def finalize_eval_data(store, device):
             "attr_true": {
                 attr: local_attrs[f"{attr}_true"] for attr in ATTR_NAMES
             },
+            "pose_reg_pred": local_pose_pred,
+            "pose_reg_true": local_pose_true,
         }
 
     gathered_ids = all_gather_padded_tensor(local_ids)
@@ -136,6 +175,12 @@ def finalize_eval_data(store, device):
             merged[f"{attr}_true"] = np.concatenate(
                 [p["attrs"][f"{attr}_true"] for p in active], axis=0
             )
+        merged["pose_reg_pred"] = np.concatenate(
+            [p["attrs"]["pose_reg_pred"] for p in active], axis=0
+        )
+        merged["pose_reg_true"] = np.concatenate(
+            [p["attrs"]["pose_reg_true"] for p in active], axis=0
+        )
     else:
         merged = {}
         for attr in ATTR_NAMES:
@@ -143,6 +188,8 @@ def finalize_eval_data(store, device):
             merged[f"{attr}_preds"] = np.empty(0)
             merged[f"{attr}_probs"] = np.empty((0, 0))
             merged[f"{attr}_true"] = np.empty(0)
+        merged["pose_reg_pred"] = np.empty((0, 3), dtype=np.float32)
+        merged["pose_reg_true"] = np.empty((0, 3), dtype=np.float32)
 
     return {
         "all_ids": all_ids,
@@ -151,6 +198,8 @@ def finalize_eval_data(store, device):
         "attr_preds": {attr: merged[f"{attr}_preds"] for attr in ATTR_NAMES},
         "attr_probs": {attr: merged[f"{attr}_probs"] for attr in ATTR_NAMES},
         "attr_true": {attr: merged[f"{attr}_true"] for attr in ATTR_NAMES},
+        "pose_reg_pred": merged["pose_reg_pred"],
+        "pose_reg_true": merged["pose_reg_true"],
     }
 
 
@@ -171,6 +220,7 @@ def evaluate_dataloader(
 ):
     model.eval()
     store = _new_attr_store() if collect_attrs else None
+    pose_scale = float(getattr(model, "pose_scale", 1.0))
     loss_sums = None
     total_samples = 0
 
@@ -195,7 +245,7 @@ def evaluate_dataloader(
                         loss_sums[i] += v * bs
 
             if collect_attrs:
-                _collect_attrs(result, y_dev, store)
+                _collect_attrs(result, y_dev, store, pose_scale=pose_scale)
 
     losses = ()
     if criterion is not None:

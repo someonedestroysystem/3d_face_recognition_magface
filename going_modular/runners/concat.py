@@ -14,6 +14,7 @@ from .common import (
     prepare,
     plan_gpus,
     resolve_path,
+    resolve_pose_config,
     run_main,
     setup_training,
 )
@@ -73,7 +74,14 @@ def _run_training(
     backbone2.load_state_dict(
         {k.replace("module.", ""): v for k, v in state2.items()}, strict=False
     )
-    model = ConcatMTLFaceRecognitionV2(backbone1, backbone2, conf["num_classes"])
+    pose_cfg = resolve_pose_config(conf)
+    model = ConcatMTLFaceRecognitionV2(
+        backbone1,
+        backbone2,
+        conf["num_classes"],
+        pose_out_dim=pose_cfg["pose_out_dim"],
+        pose_scale=pose_cfg["pose_scale"],
+    )
     for p in model.mtl_backbone1.parameters():
         p.requires_grad = False
     for p in model.mtl_backbone2.parameters():

@@ -19,8 +19,17 @@ torch.manual_seed(seed)
 class MTLFaceRecognition(torch.nn.Module):
 
 
-    def __init__(self, backbone:str, num_classes:int):
+    def __init__(
+        self,
+        backbone:str,
+        num_classes:int,
+        pose_out_dim: int = 2,
+        pose_scale: float = 1.0,
+    ):
         super(MTLFaceRecognition, self).__init__()
+        self.pose_out_dim = int(pose_out_dim)
+        self.pose_mode = "regression" if self.pose_out_dim == 3 else "classification"
+        self.pose_scale = float(pose_scale)
         
         # Backbone
         if 'convnext' in backbone:
@@ -36,14 +45,14 @@ class MTLFaceRecognition(torch.nn.Module):
         self.gender_head = GenderDetectModule()
         self.emotion_head = EmotionDetectModule()
         self.facial_hair_head = FacialHairDetectModule()
-        self.pose_head = PoseDetectModule()
+        self.pose_head = PoseDetectModule(self.pose_out_dim)
         self.spectacles_head = SpectacleDetectModule()
         
         # da_discriminator (domain adaptation)
         self.da_gender_head = GenderDetectModule()
         self.da_emotion_head = EmotionDetectModule()
         self.da_facial_hair_head = FacialHairDetectModule()
-        self.da_pose_head = PoseDetectModule()
+        self.da_pose_head = PoseDetectModule(self.pose_out_dim)
         self.da_spectacles_head = SpectacleDetectModule()
         
         # grl

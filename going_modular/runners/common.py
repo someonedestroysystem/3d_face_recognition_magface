@@ -170,6 +170,21 @@ def _ddp_worker(rank, prep, batch_sizes, world_size, train_fn):
         gpu_utils.cleanup_distributed()
 
 
+def resolve_pose_config(conf):
+    mode = str(conf.get("pose_mode", "classification")).lower()
+    if mode not in ("classification", "regression"):
+        raise SystemExit(
+            f"pose_mode phải là 'classification' hoặc 'regression', nhận được: {mode}"
+        )
+    if mode == "regression":
+        return {
+            "pose_mode": mode,
+            "pose_out_dim": 3,
+            "pose_scale": float(conf.get("pose_scale", 90.0)),
+        }
+    return {"pose_mode": mode, "pose_out_dim": 2, "pose_scale": 1.0}
+
+
 def setup_training(
     conf,
     cfg,

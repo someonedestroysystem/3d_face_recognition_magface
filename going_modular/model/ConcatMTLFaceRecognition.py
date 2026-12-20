@@ -83,8 +83,12 @@ class ConcatMTLFaceRecognitionV3(_ConcatFaceBase):
     _backbone_attrs = ("mtl_normalmap", "mtl_albedo", "mtl_depthmap")
 
     def __init__(self, mtl_normalmap: MTLFaceRecognition, mtl_albedo: MTLFaceRecognition,
-                 mtl_depthmap: MTLFaceRecognition, num_classes):
+                 mtl_depthmap: MTLFaceRecognition, num_classes,
+                 pose_out_dim: int = 2, pose_scale: float = 1.0):
         super().__init__()
+        self.pose_out_dim = int(pose_out_dim)
+        self.pose_mode = "regression" if self.pose_out_dim == 3 else "classification"
+        self.pose_scale = float(pose_scale)
         self.mtl_normalmap = mtl_normalmap
         self.mtl_albedo = mtl_albedo
         self.mtl_depthmap = mtl_depthmap
@@ -92,7 +96,7 @@ class ConcatMTLFaceRecognitionV3(_ConcatFaceBase):
         self.gender_head = Linear(1536, 2)
         self.emotion_head = Linear(1536, 2)
         self.facial_hair_head = Linear(1536, 2)
-        self.pose_head = Linear(1536, 2)
+        self.pose_head = Linear(1536, self.pose_out_dim)
         self.spectacles_head = Linear(1536, 2)
 
 
@@ -100,13 +104,17 @@ class ConcatMTLFaceRecognitionV2(_ConcatFaceBase):
     _backbone_attrs = ("mtl_backbone1", "mtl_backbone2")
 
     def __init__(self, mtl_backbone1: MTLFaceRecognition,
-                 mtl_backbone2: MTLFaceRecognition, num_classes):
+                 mtl_backbone2: MTLFaceRecognition, num_classes,
+                 pose_out_dim: int = 2, pose_scale: float = 1.0):
         super().__init__()
+        self.pose_out_dim = int(pose_out_dim)
+        self.pose_mode = "regression" if self.pose_out_dim == 3 else "classification"
+        self.pose_scale = float(pose_scale)
         self.mtl_backbone1 = mtl_backbone1
         self.mtl_backbone2 = mtl_backbone2
         self.id_head = MagLinear(1024, num_classes)
         self.gender_head = Linear(1024, 2)
         self.emotion_head = Linear(1024, 2)
         self.facial_hair_head = Linear(1024, 2)
-        self.pose_head = Linear(1024, 2)
+        self.pose_head = Linear(1024, self.pose_out_dim)
         self.spectacles_head = Linear(1024, 2)

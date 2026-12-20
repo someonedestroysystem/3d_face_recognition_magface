@@ -35,13 +35,16 @@ def _make_transform(conf):
 
 
 def _make_dataset(conf, split, transform):
+    pose_mode = conf.get("pose_mode", "classification")
     if "type_1" in conf and "type_2" in conf:
         return ConcatCustomPhotometricDatasetV2(
             conf["dataset_dir"], split,
             conf["type_1"], conf["type_2"], transform,
+            pose_mode=pose_mode,
         )
     return CustomPhotometricDataset(
-        conf["dataset_dir"], split, transform, conf["type"]
+        conf["dataset_dir"], split, transform, conf["type"],
+        pose_mode=pose_mode,
     )
 
 

@@ -14,6 +14,7 @@ from .common import (
     prepare,
     plan_gpus,
     resolve_path as resolve_dataset_dir,
+    resolve_pose_config,
     run_main,
     setup_training,
 )
@@ -61,7 +62,13 @@ def _run_training(
     train_eval_dataloader = setup["train_eval_dataloader"]
     sync_bn = setup["sync_bn"]
 
-    model = MTLFaceRecognition(conf["backbone"], conf["num_classes"])
+    pose_cfg = resolve_pose_config(conf)
+    model = MTLFaceRecognition(
+        conf["backbone"],
+        conf["num_classes"],
+        pose_out_dim=pose_cfg["pose_out_dim"],
+        pose_scale=pose_cfg["pose_scale"],
+    )
     if distributed and sync_bn:
         model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
     model = model.to(device)

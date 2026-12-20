@@ -20,6 +20,31 @@ random.seed(seed)
 # Dataset có 3 split: train, val, test.
 # probe/gallery là 2 subset của test (cột `subset`), dùng cho đánh giá open-set.
 VALID_SPLITS = ['train', 'val', 'test']
+POSE_ANGLE_COLUMNS = ("Pose_Yaw", "Pose_Pitch", "Pose_Roll")
+POSE_MODES = ("classification", "regression")
+
+
+def _normalize_pose_mode(pose_mode):
+    mode = str(pose_mode or "classification").lower()
+    if mode not in POSE_MODES:
+        raise ValueError(f"pose_mode phải thuộc {POSE_MODES}, nhận được: {pose_mode}")
+    return mode
+
+
+def _require_pose_columns(df):
+    missing = [col for col in POSE_ANGLE_COLUMNS if col not in df.columns]
+    if missing:
+        raise ValueError(f"Thiếu cột pose 6DRepNet trong metadata: {missing}")
+
+
+def _read_pose_angles(row, has_pose_angles):
+    if not has_pose_angles:
+        return 0.0, 0.0, 0.0
+    return (
+        float(row["Pose_Yaw"]),
+        float(row["Pose_Pitch"]),
+        float(row["Pose_Roll"]),
+    )
 
 
 def resolve_metadata_path(dataset_dir, split):
@@ -62,14 +87,23 @@ class LoadImage:
 
 class CustomPhotometricDataset(Dataset):
     
-    def __init__(self, dataset_dir: str, split: str, transform, data_type: str = 'normalmap'):
+    def __init__(
+        self,
+        dataset_dir: str,
+        split: str,
+        transform,
+        data_type: str = 'normalmap',
+        pose_mode: str = 'classification',
+    ):
         '''
             split = ['train', 'val', 'test']
             data_type = ['normalmap', 'depthmap', 'albedo']
+            pose_mode = ['classification', 'regression']
         '''
         self.dataset_dir = Path(dataset_dir)
         self.transform = transform
         self.data_type = data_type.lower()
+        self.pose_mode = _normalize_pose_mode(pose_mode)
         
         # 1. Xác định file CSV dựa vào tham số train
         self.metadata_path = resolve_metadata_path(self.dataset_dir, split)
@@ -79,6 +113,9 @@ class CustomPhotometricDataset(Dataset):
             
         # Đọc file CSV MỘT LẦN DUY NHẤT và lưu vào self.df
         self.df = pd.read_csv(self.metadata_path)
+        if self.pose_mode == "regression":
+            _require_pose_columns(self.df)
+        self.has_pose_angles = all(col in self.df.columns for col in POSE_ANGLE_COLUMNS)
         
         # 2. Ánh xạ type sang tên file ảnh mới
         filename_mapping = {
@@ -112,6 +149,7 @@ class CustomPhotometricDataset(Dataset):
         numpy_image = LoadImage.load_exr_rgb(image_path)
         
         gender, spectacles, facial_hair, pose, emotion = self.__extract_csv(index)
+        yaw, pitch, roll = _read_pose_angles(self.df.iloc[index], self.has_pose_angles)
         label = image_path.parent.parent.name
         label_index = self.classes.index(label)
         
@@ -120,7 +158,10 @@ class CustomPhotometricDataset(Dataset):
         
         # Đổi tử HWC sang CHW cho torch
         X = torch.from_numpy(numpy_image).permute(2,0,1)
-        y = torch.tensor([label_index, gender, spectacles, facial_hair, pose, emotion], dtype=torch.int)
+        y = torch.tensor(
+            [label_index, gender, spectacles, facial_hair, pose, emotion, yaw, pitch, roll],
+            dtype=torch.float32,
+        )
         return X, y
         
     def __extract_csv(self, index: int):
@@ -130,13 +171,17 @@ class CustomPhotometricDataset(Dataset):
 
 class ConcatCustomPhotometricDatasetV3(Dataset):
     
-    def __init__(self, dataset_dir:str, split:str, transform):
+    def __init__(self, dataset_dir:str, split:str, transform, pose_mode: str = 'classification'):
         self.dataset_dir = Path(dataset_dir)
         
         self.metadata_path = resolve_metadata_path(self.dataset_dir, split)
         
         # Đọc file CSV MỘT LẦN DUY NHẤT và lưu vào self.df
         self.df = pd.read_csv(self.metadata_path)
+        self.pose_mode = _normalize_pose_mode(pose_mode)
+        if self.pose_mode == "regression":
+            _require_pose_columns(self.df)
+        self.has_pose_angles = all(col in self.df.columns for col in POSE_ANGLE_COLUMNS)
         
         self.transform = transform
         
@@ -202,6 +247,7 @@ class ConcatCustomPhotometricDatasetV3(Dataset):
         facial_hair = int(row['Facial_Hair'])
         pose = int(row['Pose'])
         emotion = int(row['Emotion'])
+        yaw, pitch, roll = _read_pose_angles(row, self.has_pose_angles)
         
         if self.transform:
             transformed = self.transform(image=numpy_normal, albedo=numpy_albedo, depthmap=numpy_depth)
@@ -215,17 +261,29 @@ class ConcatCustomPhotometricDatasetV3(Dataset):
             torch.from_numpy(numpy_albedo).permute(2, 0, 1), 
             torch.from_numpy(numpy_depth).permute(2, 0, 1)
         ), dim=0)
-        y = torch.tensor([label_index, gender, spectacles, facial_hair, pose, emotion], dtype=torch.int)
+        y = torch.tensor(
+            [label_index, gender, spectacles, facial_hair, pose, emotion, yaw, pitch, roll],
+            dtype=torch.float32,
+        )
         return X, y
         
 
 class ConcatCustomPhotometricDatasetV2(Dataset):
     
-    def __init__(self, dataset_dir:str, split:str, data_type_1:str, data_type_2:str, transform):
+    def __init__(
+        self,
+        dataset_dir:str,
+        split:str,
+        data_type_1:str,
+        data_type_2:str,
+        transform,
+        pose_mode: str = 'classification',
+    ):
         self.dataset_dir = Path(dataset_dir)
         self.transform = transform
         self.data_type_1 = data_type_1.lower()
         self.data_type_2 = data_type_2.lower()
+        self.pose_mode = _normalize_pose_mode(pose_mode)
         
         # 1. Xác định file CSV dựa vào tham số train
         self.metadata_path = resolve_metadata_path(self.dataset_dir, split)
@@ -235,6 +293,9 @@ class ConcatCustomPhotometricDatasetV2(Dataset):
             
         # Đọc file CSV MỘT LẦN DUY NHẤT và lưu vào self.df
         self.df = pd.read_csv(self.metadata_path)
+        if self.pose_mode == "regression":
+            _require_pose_columns(self.df)
+        self.has_pose_angles = all(col in self.df.columns for col in POSE_ANGLE_COLUMNS)
         
         # 2. Ánh xạ type sang tên file ảnh mới
         filename_mapping = {
@@ -301,6 +362,7 @@ class ConcatCustomPhotometricDatasetV2(Dataset):
         facial_hair = int(row['Facial_Hair'])
         pose = int(row['Pose'])
         emotion = int(row['Emotion'])
+        yaw, pitch, roll = _read_pose_angles(row, self.has_pose_angles)
         
         if self.transform:
             transformed = self.transform(image=numpy_type1, image2=numpy_type2)
@@ -312,7 +374,10 @@ class ConcatCustomPhotometricDatasetV2(Dataset):
             torch.from_numpy(numpy_type1).permute(2, 0, 1),
             torch.from_numpy(numpy_type2).permute(2, 0, 1), 
         ), dim=0)
-        y = torch.tensor([label_index, gender, spectacles, facial_hair, pose, emotion], dtype=torch.int)
+        y = torch.tensor(
+            [label_index, gender, spectacles, facial_hair, pose, emotion, yaw, pitch, roll],
+            dtype=torch.float32,
+        )
         return X, y
         
 
@@ -488,9 +553,12 @@ def _create_dataloaders(config, train_transform, eval_transform, make_dataset):
 def create_multitask_dataloader(
     config, train_transform, test_transform
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
+    pose_mode = config.get("pose_mode", "classification")
+
     def make_dataset(split, transform):
         return CustomPhotometricDataset(
-            config["dataset_dir"], split, transform, config["type"]
+            config["dataset_dir"], split, transform, config["type"],
+            pose_mode=pose_mode,
         )
 
     return _create_dataloaders(config, train_transform, test_transform, make_dataset)
@@ -499,6 +567,8 @@ def create_multitask_dataloader(
 def create_concatv2_multitask_dataloader(
     config, train_transform, test_transform
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
+    pose_mode = config.get("pose_mode", "classification")
+
     def make_dataset(split, transform):
         return ConcatCustomPhotometricDatasetV2(
             config["dataset_dir"],
@@ -506,6 +576,7 @@ def create_concatv2_multitask_dataloader(
             config["type_1"],
             config["type_2"],
             transform,
+            pose_mode=pose_mode,
         )
 
     return _create_dataloaders(config, train_transform, test_transform, make_dataset)
@@ -514,9 +585,11 @@ def create_concatv2_multitask_dataloader(
 def create_concatv3_multitask_dataloader(
     config, train_transform, test_transform
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
+    pose_mode = config.get("pose_mode", "classification")
+
     def make_dataset(split, transform):
         return ConcatCustomPhotometricDatasetV3(
-            config["dataset_dir"], split, transform
+            config["dataset_dir"], split, transform, pose_mode=pose_mode
         )
 
     return _create_dataloaders(config, train_transform, test_transform, make_dataset)

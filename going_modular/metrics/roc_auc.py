@@ -99,12 +99,12 @@ def compute_auc_from_data(data):
     # --- Thuộc tính: AUROC one-vs-rest chuẩn nếu có dữ liệu mới ---
     if "attr_probs" in data and "attr_true" in data:
         for attr in ATTR_NAMES:
-            auc_scores[attr] = _safe_attribute_auroc(
-                data["attr_true"][attr], data["attr_probs"][attr]
-            )
-            auc_scores[f"{attr}_acc"] = _safe_attribute_accuracy(
-                data["attr_true"][attr], data["attr_probs"][attr]
-            )
+            probs = data["attr_probs"].get(attr)
+            true = data["attr_true"].get(attr)
+            if probs is None or true is None or np.asarray(probs).size == 0:
+                continue
+            auc_scores[attr] = _safe_attribute_auroc(true, probs)
+            auc_scores[f"{attr}_acc"] = _safe_attribute_accuracy(true, probs)
     else:
         # Tương thích ngược với dữ liệu cũ (correctness vs confidence)
         for task in all_labels:

@@ -1,3 +1,4 @@
+import math
 import os
 
 import torch
@@ -10,6 +11,7 @@ from torch.utils.tensorboard import SummaryWriter
 from ..metrics.centroid_metrics import compute_centroid_metrics
 from ..metrics.eval_utils import evaluate_dataloader
 from ..metrics.open_set import evaluate_open_set
+from ..metrics.pose_metrics import compute_pose_metrics
 from ..metrics.roc_auc import compute_auc, compute_auc_from_data, gather_data
 from ..utils.ModelCheckPoint import ModelCheckpoint
 from ..utils.MultiMetricEarlyStopping import MultiMetricEarlyStopping
@@ -159,6 +161,7 @@ def fit(
         if is_main:
             val_auc = compute_auc_from_data(val_data)
             val_centroid = compute_centroid_metrics(val_data, n_boot=0)
+            val_pose = compute_pose_metrics(val_data)
 
             writer.add_scalar('Loss/train', train_loss, epoch + 1)
             for name in val_loss_names:
@@ -168,10 +171,16 @@ def fit(
                     global_step=epoch + 1,
                 )
             for name in auc_names:
+                train_val = train_auc.get(name) if train_auc else None
+                val_val = val_auc.get(name)
+                if train_val is None or val_val is None:
+                    continue
+                if math.isnan(float(train_val)) or math.isnan(float(val_val)):
+                    continue
                 tag = {'id_cosine': 'cosine', 'id_euclidean': 'euclidean'}.get(name, name)
                 writer.add_scalars(
                     main_tag=f'AUC/{tag}',
-                    tag_scalar_dict={'train': train_auc[name], 'val': val_auc[name]},
+                    tag_scalar_dict={'train': train_val, 'val': val_val},
                     global_step=epoch + 1,
                 )
             writer.add_scalar('Centroid/margin', val_centroid['centroid_margin'], global_step=epoch + 1)
@@ -183,14 +192,27 @@ def fit(
                 if tar_key in val_centroid:
                     writer.add_scalar(f'EVT/{tar_key}', val_centroid[tar_key], global_step=epoch + 1)
 
+            if val_pose is not None:
+                for key, value in val_pose.items():
+                    if key != 'pose_n_samples' and not math.isnan(float(value)):
+                        writer.add_scalar(f'Pose/{key}', value, global_step=epoch + 1)
+                print(
+                    f"  pose val: MAE={val_pose['pose_mae']:.3f}deg "
+                    f"within5={val_pose['pose_within_5deg']:.3f} "
+                    f"within10={val_pose['pose_within_10deg']:.3f}"
+                )
+
             train_metrics = {
                 "loss": train_loss,
                 **{f"loss_{name}": train_loss_map[name] for name in loss_names},
-                **{f"auc_{name}": train_auc[name] for name in auc_names},
             }
+            for name in auc_names:
+                value = train_auc.get(name) if train_auc else None
+                if value is not None and not math.isnan(float(value)):
+                    train_metrics[f"auc_{name}"] = value
+
             val_metrics = {
                 **{f"loss_{name}": val_loss_map[name] for name in val_loss_names},
-                **{f"auc_{name}": val_auc[name] for name in auc_names},
                 "centroid_margin": val_centroid['centroid_margin'],
                 "d_prime": val_centroid['d_prime'],
                 "fisher_ratio": val_centroid['fisher_ratio'],
@@ -200,6 +222,12 @@ def fit(
                 "tar_at_far_1e-3": val_centroid.get('tar_at_far_1e-3'),
                 "tar_at_far_1e-4": val_centroid.get('tar_at_far_1e-4'),
             }
+            for name in auc_names:
+                value = val_auc.get(name)
+                if value is not None and not math.isnan(float(value)):
+                    val_metrics[f"auc_{name}"] = value
+            if val_pose is not None:
+                val_metrics.update(val_pose)
 
             process = ProgressMeter(
                 train_metrics=train_metrics,
@@ -248,12 +276,14 @@ def fit(
                     'tar_at_far_1e-2': val_centroid.get('tar_at_far_1e-2'),
                     'tar_at_far_1e-3': val_centroid.get('tar_at_far_1e-3'),
                     'tar_at_far_1e-4': val_centroid.get('tar_at_far_1e-4'),
-                    'auc_gender': val_auc['gender'],
-                    'auc_spectacles': val_auc['spectacles'],
-                    'auc_facial_hair': val_auc['facial_hair'],
-                    'auc_pose': val_auc['pose'],
-                    'auc_emotion': val_auc['emotion'],
+                    'auc_gender': val_auc.get('gender'),
+                    'auc_spectacles': val_auc.get('spectacles'),
+                    'auc_facial_hair': val_auc.get('facial_hair'),
+                    'auc_pose': val_auc.get('pose'),
+                    'auc_emotion': val_auc.get('emotion'),
                 }
+                if val_pose is not None:
+                    es_metric_map.update(val_pose)
                 es_values = [es_metric_map[k] for k in early_stopping.monitor_keys]
                 early_stopping(es_values, base_model, epoch + 1)
                 if early_stopping.early_stop:
@@ -283,6 +313,7 @@ def fit(
         n_boot=int(open_set_kwargs.get('n_boot', 1000)),
         seed=int(open_set_kwargs.get('seed', 42)),
     )
+    final_pose = compute_pose_metrics(test_data)
     if is_main:
         print("\n=== CENTROID (final, 95% bootstrap CI) ===")
         for key in ('centroid_margin', 'd_prime', 'fisher_ratio', 'eer', 'verification_auc'):
@@ -292,6 +323,12 @@ def fit(
             if ci is not None:
                 writer.add_scalar(f'CentroidFinal/{key}_lo', ci[0], global_step=conf['epochs'])
                 writer.add_scalar(f'CentroidFinal/{key}_hi', ci[1], global_step=conf['epochs'])
+        if final_pose is not None:
+            print("\n=== POSE REGRESSION (final, 6DRepNet) ===")
+            for key, value in final_pose.items():
+                print(f"  {key}: {value}")
+                if key != 'pose_n_samples' and not math.isnan(float(value)):
+                    writer.add_scalar(f'PoseFinal/{key}', value, global_step=conf['epochs'])
 
     open_set_results = evaluate_open_set(
         base_model,
@@ -311,6 +348,8 @@ def fit(
             "centroid_final": final_centroid,
             "open_set": open_set_results,
         }
+        if final_pose is not None:
+            final_results["pose"] = final_pose
 
     if distributed:
         dist.barrier()
