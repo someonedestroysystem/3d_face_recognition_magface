@@ -53,16 +53,14 @@ class ModelCheckpoint:
         self.loaded_scheduler_state = False
 
     def __call__(self, model, optimizer, epoch, metrics=None, scheduler=None):
-        """
-        epoch: Epoch hiện tại, đánh số từ 1 (theo convention hiển thị).
-        """
         # Chỉ lưu checkpoint nếu đạt tần suất yêu cầu hoặc là epoch cuối (nếu cần)
         if epoch % self.save_freq != 0:
             return
 
+        base_model = model.module if hasattr(model, "module") else model
         state = {
             "epoch": epoch,
-            "model_state_dict": model.state_dict(),
+            "model_state_dict": base_model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "metrics": _to_builtin(metrics),
         }

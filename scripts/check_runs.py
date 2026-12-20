@@ -91,6 +91,24 @@ def drive_file_exists(drive_path):
     return fname in names, None
 
 
+def delete_drive_file(drive_path):
+    drive_path = drive_path.strip()
+    if not drive_path or ":" not in drive_path:
+        return False, "drive_location không hợp lệ"
+    try:
+        res = subprocess.run(
+            ["rclone", "deletefile", "--drive-use-trash=false", drive_path],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except Exception as exc:
+        return False, str(exc)
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout or "").strip()
+    return True, None
+
+
 def download_and_extract(drive_path, run_base, run_id):
     run_base.mkdir(parents=True, exist_ok=True)
     archive = run_base / f"{run_id}.tar.gz"
@@ -112,6 +130,11 @@ def download_and_extract(drive_path, run_base, run_id):
         archive.unlink()
     except OSError:
         pass
+    deleted, derr = delete_drive_file(drive_path)
+    if deleted:
+        print(f"  -> Đã xóa vĩnh viễn file trên Drive: {drive_path}", flush=True)
+    else:
+        print(f"  [warn] Không xóa được file trên Drive: {derr}", flush=True)
     return target
 
 

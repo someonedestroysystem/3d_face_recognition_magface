@@ -2,6 +2,9 @@ import numpy as np
 import torch
 from sklearn.metrics import roc_auc_score
 
+from ..utils.gpu import get_rank, is_distributed
+from .eval_utils import evaluate_dataloader
+
 # Đặt seed toàn cục
 seed = 42
 torch.manual_seed(seed)
@@ -12,81 +15,10 @@ ATTR_NAMES = ["gender", "spectacles", "facial_hair", "pose", "emotion"]
 
 def gather_data(dataloader, model, device):
     """Duyệt dataloader MỘT LẦN, thu thập id, embedding và prediction các task phụ."""
-    model.eval()
-
-    # Dữ liệu cũ (giữ để tương thích ngược)
-    all_labels_attr = {a: [] for a in ATTR_NAMES}
-    all_preds_attr = {a: [] for a in ATTR_NAMES}
-
-    # Dữ liệu mới cho AUROC one-vs-rest chuẩn
-    all_probs_attr = {a: [] for a in ATTR_NAMES}
-    all_true_attr = {a: [] for a in ATTR_NAMES}
-
-    embeddings_list = []
-
-    with torch.no_grad():
-        for batch in dataloader:
-            images, y = batch
-            id_, gender, spectacles, facial_hair, pose, emotion = (
-                y[:, 0], y[:, 1], y[:, 2], y[:, 3], y[:, 4], y[:, 5]
-            )
-            images = images.to(device)
-            x_id, x_gender, x_pose, x_emotion, x_facial_hair, x_spectacles = model.get_result(images)
-
-            embeddings_list.append((id_, x_id))
-
-            label_map = {
-                "gender": gender,
-                "spectacles": spectacles,
-                "facial_hair": facial_hair,
-                "pose": pose,
-                "emotion": emotion,
-            }
-            logits_map = {
-                "gender": x_gender,
-                "spectacles": x_spectacles,
-                "facial_hair": x_facial_hair,
-                "pose": x_pose,
-                "emotion": x_emotion,
-            }
-
-            for attr in ATTR_NAMES:
-                y_attr = label_map[attr].to(device)
-                probs = torch.softmax(logits_map[attr], dim=1)
-
-                # Mới: lưu toàn bộ phân bố xác suất + nhãn thật
-                all_probs_attr[attr].append(probs.cpu().numpy())
-                all_true_attr[attr].append(y_attr.cpu().numpy())
-
-                # Cũ: correctness vs confidence (giữ tương thích)
-                predicted_classes = probs.argmax(dim=1)
-                all_labels_attr[attr].append(
-                    (predicted_classes == y_attr).int().cpu().numpy()
-                )
-                all_preds_attr[attr].append(
-                    torch.gather(probs, 1, y_attr.unsqueeze(1).long())
-                    .squeeze(1)
-                    .cpu()
-                    .numpy()
-                )
-
-    for attr in ATTR_NAMES:
-        all_labels_attr[attr] = np.concatenate(all_labels_attr[attr])
-        all_preds_attr[attr] = np.concatenate(all_preds_attr[attr])
-        all_probs_attr[attr] = np.concatenate(all_probs_attr[attr], axis=0)
-        all_true_attr[attr] = np.concatenate(all_true_attr[attr], axis=0)
-
-    all_ids = torch.cat([x[0] for x in embeddings_list], dim=0)
-    all_embeddings = torch.cat([x[1] for x in embeddings_list], dim=0)
-
-    return {
-        "all_ids": all_ids,
-        "all_embeddings": all_embeddings,
-        "attr_labels": all_labels_attr,
-        "attr_preds": all_preds_attr,
-        "attr_probs": all_probs_attr,
-        "attr_true": all_true_attr,
-    }
+    _, data = evaluate_dataloader(
+        dataloader, model, device, criterion=None, collect_attrs=True
+    )
+    return data
 
 
 def _safe_attribute_auroc(y_true, y_prob):
@@ -196,4 +128,6 @@ def compute_auc_from_data(data):
 def compute_auc(dataloader, model, device):
     """Wrapper: gather + compute (giữ backward compat)."""
     data = gather_data(dataloader, model, device)
+    if is_distributed() and get_rank() != 0:
+        return None
     return compute_auc_from_data(data)

@@ -1,7 +1,7 @@
 import torch
 from torch.utils.data import Dataset, DataLoader, Sampler
 
-import cv2, os
+import cv2, os, math
 from pathlib import Path
 from typing import Tuple
 import random
@@ -10,14 +10,16 @@ import numpy as np
 import OpenEXR
 import Imath
 
+from ..utils.gpu import resolve_num_workers, seed_worker
+
 # Đặt seed toàn cục
 seed = 42
 torch.manual_seed(seed)
 random.seed(seed)
 
-# Dataset chỉ có 2 split chính: train và test.
-# probe/gallery là 2 subset của test, dùng cho đánh giá open-set.
-VALID_SPLITS = ['train', 'val', 'test', 'probe', 'gallery']
+# Dataset có 3 split: train, val, test.
+# probe/gallery là 2 subset của test (cột `subset`), dùng cho đánh giá open-set.
+VALID_SPLITS = ['train', 'val', 'test']
 
 
 def resolve_metadata_path(dataset_dir, split):
@@ -62,7 +64,7 @@ class CustomPhotometricDataset(Dataset):
     
     def __init__(self, dataset_dir: str, split: str, transform, data_type: str = 'normalmap'):
         '''
-            split = ['train', 'test', 'probe', 'gallery']
+            split = ['train', 'val', 'test']
             data_type = ['normalmap', 'depthmap', 'albedo']
         '''
         self.dataset_dir = Path(dataset_dir)
@@ -330,164 +332,191 @@ class UniqueIdBatchSampler(Sampler):
     def __len__(self): return len(self.labels) // self.batch_size
 
 
-def create_multitask_dataloader(config, train_transform, test_transform) -> Tuple[DataLoader, DataLoader]:
-    train_data = CustomPhotometricDataset(config['dataset_dir'], 'train', train_transform, config['type'])
-    test_data = CustomPhotometricDataset(config['dataset_dir'], 'test', test_transform, config['type'])
+class DistributedUniqueIdBatchSampler(Sampler):
+    def __init__(
+        self,
+        labels,
+        local_batch_sizes,
+        rank=0,
+        seed=42,
+        drop_last=False,
+    ):
+        self.labels = np.asarray(labels)
+        self.unique_labels = sorted(set(int(x) for x in self.labels))
+        self.label_indices = {l: [] for l in self.unique_labels}
+        for idx, lab in enumerate(self.labels):
+            self.label_indices[int(lab)].append(idx)
+        self.local_batch_sizes = [int(x) for x in local_batch_sizes]
+        self.num_replicas = len(self.local_batch_sizes)
+        self.rank = int(rank)
+        if not (0 <= self.rank < self.num_replicas):
+            raise ValueError(f"rank={self.rank} ngoài [0, {self.num_replicas})")
+        self.global_batch_size = sum(self.local_batch_sizes)
+        if self.global_batch_size > len(self.unique_labels):
+            raise ValueError(
+                f"global batch {self.global_batch_size} > số identity {len(self.unique_labels)}"
+            )
+        if self.global_batch_size > len(self.labels):
+            raise ValueError(
+                f"global batch {self.global_batch_size} > số mẫu {len(self.labels)}"
+            )
+        self.seed = int(seed)
+        self.drop_last = bool(drop_last)
+        self.epoch = 0
 
-    use_sampler = config.get('use_sampler', False)
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
 
-    if use_sampler:
+    @property
+    def steps_per_epoch(self):
+        if self.drop_last:
+            steps = len(self.labels) // self.global_batch_size
+        else:
+            steps = math.ceil(len(self.labels) / self.global_batch_size)
+        return max(1, steps)
+
+    @property
+    def local_batch_size(self):
+        return self.local_batch_sizes[self.rank]
+
+    def __len__(self):
+        return self.steps_per_epoch
+
+    def __iter__(self):
+        g = torch.Generator()
+        g.manual_seed(self.seed + self.epoch)
+        offset = sum(self.local_batch_sizes[: self.rank])
+        n_local = self.local_batch_size
+        steps = self.steps_per_epoch
+        for _ in range(steps):
+            perm = torch.randperm(len(self.unique_labels), generator=g)[
+                : self.global_batch_size
+            ].tolist()
+            chosen = [self.unique_labels[i] for i in perm]
+            indices = []
+            for lab in chosen:
+                arr = self.label_indices[lab]
+                j = int(torch.randint(0, len(arr), (1,), generator=g).item())
+                indices.append(arr[j])
+            yield indices[offset : offset + n_local]
+
+
+def get_train_labels(dataset):
+    if hasattr(dataset, "data"):
+        return [int(item[-1]) for item in dataset.data]
+    df = dataset.df
+    unique_ids = sorted(df["id"].astype(str).unique().tolist())
+    id_to_label = {v: i for i, v in enumerate(unique_ids)}
+    return [id_to_label[str(v)] for v in df["id"]]
+
+
+def build_dataloader(
+    dataset,
+    config,
+    *,
+    batch_size=None,
+    shuffle=False,
+    sampler=None,
+    batch_sampler=None,
+    training=False,
+    drop_last=False,
+    rank=None,
+):
+    num_workers = resolve_num_workers(config)
+    use_cuda = torch.cuda.is_available()
+    pin_memory = bool(config.get("pin_memory", use_cuda))
+    kwargs = {
+        "dataset": dataset,
+        "num_workers": num_workers,
+        "pin_memory": pin_memory,
+        "drop_last": bool(drop_last),
+    }
+    if batch_sampler is not None:
+        kwargs["batch_sampler"] = batch_sampler
+    else:
+        kwargs["batch_size"] = batch_size
+        if sampler is not None:
+            kwargs["sampler"] = sampler
+        else:
+            kwargs["shuffle"] = bool(shuffle)
+            if shuffle:
+                seed = int(config.get("seed", 42))
+                gen = torch.Generator()
+                gen.manual_seed(seed + (0 if rank is None else int(rank)))
+                kwargs["generator"] = gen
+    if num_workers > 0:
+        kwargs["worker_init_fn"] = seed_worker
+        kwargs["persistent_workers"] = bool(config.get("persistent_workers", True))
+        kwargs["prefetch_factor"] = int(config.get("prefetch_factor", 4))
+    return DataLoader(**kwargs)
+
+
+def _create_train_loader(train_data, config):
+    if config.get("use_sampler", False):
         print(">>> SingleLoader: MODE = PK SAMPLER")
-        df = pd.read_csv(resolve_metadata_path(config['dataset_dir'], 'train'))
-        unique_ids = sorted(df['id'].unique())
-        id_to_label = {id_val: i for i, id_val in enumerate(unique_ids)}
-        labels_list = [id_to_label[row['id']] for _, row in df.iterrows()]
-        train_dataloader = DataLoader(
+        labels = get_train_labels(train_data)
+        return build_dataloader(
             train_data,
-            batch_sampler=UniqueIdBatchSampler(labels_list, batch_size=config['batch_size']),
-            num_workers=config['num_workers'],
+            config,
+            batch_sampler=UniqueIdBatchSampler(labels, batch_size=config["batch_size"]),
+            training=True,
         )
-    else:
-        train_dataloader = DataLoader(
-            train_data,
-            batch_size=config['batch_size'],
-            shuffle=True,
-            num_workers=config['num_workers'],
-        )
-
-    test_dataloader = DataLoader(
-        test_data,
-        batch_size=64,
-        shuffle=False,
-        num_workers=config['num_workers'],
-    )
-
-    return train_dataloader, test_dataloader
-
-
-def create_concatv2_multitask_dataloader(config, train_transform, test_transform) -> Tuple[DataLoader, DataLoader]:
-    train_data = ConcatCustomPhotometricDatasetV2(
-        config['dataset_dir'], 'train',
-        config['type_1'], config['type_2'], train_transform,
-    )
-    test_data = ConcatCustomPhotometricDatasetV2(
-        config['dataset_dir'], 'test',
-        config['type_1'], config['type_2'], test_transform,
-    )
-
-    use_sampler = config.get('use_sampler', False)
-
-    if use_sampler:
-        print(">>> SingleLoader: MODE = PK SAMPLER")
-        df = pd.read_csv(resolve_metadata_path(config['dataset_dir'], 'train'))
-        unique_ids = sorted(df['id'].unique())
-        id_to_label = {id_val: i for i, id_val in enumerate(unique_ids)}
-        labels_list = [id_to_label[row['id']] for _, row in df.iterrows()]
-        train_dataloader = DataLoader(
-            train_data,
-            batch_sampler=UniqueIdBatchSampler(labels_list, batch_size=config['batch_size']),
-            num_workers=config['num_workers'],
-        )
-    else:
-        train_dataloader = DataLoader(
-            train_data,
-            batch_size=config['batch_size'],
-            shuffle=True,
-            num_workers=config['num_workers'],
-        )
-
-    test_dataloader = DataLoader(
-        test_data,
-        batch_size=config['batch_size'],
-        shuffle=False,
-        num_workers=config['num_workers'],
-    )
-    return train_dataloader, test_dataloader
-
-
-def create_concatv3_multitask_dataloader(config, train_transform, test_transform) -> Tuple[DataLoader, DataLoader]:
-    train_data = ConcatCustomPhotometricDatasetV3(config['dataset_dir'], 'train', train_transform)
-    test_data = ConcatCustomPhotometricDatasetV3(config['dataset_dir'], 'test', test_transform)
-
-    use_sampler = config.get('use_sampler', False)
-
-    if use_sampler:
-        print(">>> SingleLoader: MODE = PK SAMPLER")
-        df = pd.read_csv(resolve_metadata_path(config['dataset_dir'], 'train'))
-        unique_ids = sorted(df['id'].unique())
-        id_to_label = {id_val: i for i, id_val in enumerate(unique_ids)}
-        labels_list = [id_to_label[row['id']] for _, row in df.iterrows()]
-        train_dataloader = DataLoader(
-            train_data,
-            batch_sampler=UniqueIdBatchSampler(labels_list, batch_size=config['batch_size']),
-            num_workers=config['num_workers'],
-        )
-    else:
-        train_dataloader = DataLoader(
-            train_data,
-            batch_size=config['batch_size'],
-            shuffle=True,
-            num_workers=config['num_workers'],
-        )
-
-    test_dataloader = DataLoader(
-        test_data,
-        batch_size=config['batch_size'],
-        shuffle=False,
-        num_workers=config['num_workers'],
-    )
-    return train_dataloader, test_dataloader
-
-
-def create_val_dataloader(config, transform, concat=False):
-    """Tạo validation dataloader cho single hoặc concat (không shuffle, không augmentation)."""
-    if concat:
-        val_data = ConcatCustomPhotometricDatasetV2(
-            config['dataset_dir'], 'val',
-            config['type_1'], config['type_2'], transform,
-        )
-    else:
-        val_data = CustomPhotometricDataset(
-            config['dataset_dir'], 'val', transform, config['type']
-        )
-    batch_size = config.get('eval_batch_size', 64)
-    return DataLoader(
-        val_data,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=config['num_workers'],
+    return build_dataloader(
+        train_data,
+        config,
+        batch_size=config["batch_size"],
+        shuffle=True,
+        training=True,
     )
 
 
-def create_probe_gallery_dataloaders(config, transform, concat=False):
-    """Tạo 2 dataloader probe/gallery (shuffle=False) cho đánh giá open-set.
-
-    Dùng split `probe` / `gallery` (1 ảnh/ID trong gallery).
-    """
-    if concat:
-        probe_data = ConcatCustomPhotometricDatasetV2(
-            config['dataset_dir'], 'probe',
-            config['type_1'], config['type_2'], transform
-        )
-        gallery_data = ConcatCustomPhotometricDatasetV2(
-            config['dataset_dir'], 'gallery',
-            config['type_1'], config['type_2'], transform
-        )
-    else:
-        probe_data = CustomPhotometricDataset(
-            config['dataset_dir'], 'probe', transform, config['type']
-        )
-        gallery_data = CustomPhotometricDataset(
-            config['dataset_dir'], 'gallery', transform, config['type']
-        )
-
-    batch_size = config.get('eval_batch_size', 64)
-    probe_loader = DataLoader(
-        probe_data, batch_size=batch_size, shuffle=False,
-        num_workers=config['num_workers'],
+def _create_dataloaders(config, train_transform, eval_transform, make_dataset):
+    train_data = make_dataset("train", train_transform)
+    val_data = make_dataset("val", eval_transform)
+    test_data = make_dataset("test", eval_transform)
+    train_dataloader = _create_train_loader(train_data, config)
+    eval_batch_size = int(config.get("eval_batch_size", 64))
+    val_dataloader = build_dataloader(
+        val_data, config, batch_size=eval_batch_size, shuffle=False
     )
-    gallery_loader = DataLoader(
-        gallery_data, batch_size=batch_size, shuffle=False,
-        num_workers=config['num_workers'],
+    test_dataloader = build_dataloader(
+        test_data, config, batch_size=eval_batch_size, shuffle=False
     )
-    return probe_loader, gallery_loader
+    return train_dataloader, val_dataloader, test_dataloader
+
+
+def create_multitask_dataloader(
+    config, train_transform, test_transform
+) -> Tuple[DataLoader, DataLoader, DataLoader]:
+    def make_dataset(split, transform):
+        return CustomPhotometricDataset(
+            config["dataset_dir"], split, transform, config["type"]
+        )
+
+    return _create_dataloaders(config, train_transform, test_transform, make_dataset)
+
+
+def create_concatv2_multitask_dataloader(
+    config, train_transform, test_transform
+) -> Tuple[DataLoader, DataLoader, DataLoader]:
+    def make_dataset(split, transform):
+        return ConcatCustomPhotometricDatasetV2(
+            config["dataset_dir"],
+            split,
+            config["type_1"],
+            config["type_2"],
+            transform,
+        )
+
+    return _create_dataloaders(config, train_transform, test_transform, make_dataset)
+
+
+def create_concatv3_multitask_dataloader(
+    config, train_transform, test_transform
+) -> Tuple[DataLoader, DataLoader, DataLoader]:
+    def make_dataset(split, transform):
+        return ConcatCustomPhotometricDatasetV3(
+            config["dataset_dir"], split, transform
+        )
+
+    return _create_dataloaders(config, train_transform, test_transform, make_dataset)

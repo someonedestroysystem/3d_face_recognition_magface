@@ -10,28 +10,20 @@ Metric chính:
 """
 
 import numpy as np
-import torch
 
 from .stat_utils import (
     bootstrap_ci,
     compute_auc,
     compute_eer,
     far_key,
+    fit_gpd_tail,
+    l2_normalize as _l2_normalize,
     pair_scores,
     tar_at_far,
+    to_numpy as _to_numpy,
 )
 
 DEFAULT_FAR_TARGETS = (1e-2, 1e-3, 1e-4)
-
-
-def _to_numpy(x):
-    if torch.is_tensor(x):
-        return x.detach().cpu().numpy()
-    return np.asarray(x)
-
-
-def _l2_normalize(x, eps=1e-12):
-    return x / (np.linalg.norm(x, axis=1, keepdims=True) + eps)
 
 
 def _compute_core(ids, embeddings, far_targets=DEFAULT_FAR_TARGETS, use_evt=True):
@@ -100,9 +92,12 @@ def _compute_core(ids, embeddings, far_targets=DEFAULT_FAR_TARGETS, use_evt=True
     tars = {}
     tars_thresholds = {}
     tars_evt = {}
+    evt_fit = fit_gpd_tail(impostor) if (has_both and use_evt) else None
     for far in far_targets:
         if has_both:
-            tar, thr, used_evt = tar_at_far(genuine, impostor, far, use_evt=use_evt)
+            tar, thr, used_evt = tar_at_far(
+                genuine, impostor, far, use_evt=use_evt, evt=evt_fit
+            )
         else:
             tar, thr, used_evt = float("nan"), float("nan"), False
         key = far_key(far)

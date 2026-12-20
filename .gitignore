@@ -13,9 +13,11 @@ Photometric_DB*
 minh_code
 **.pth**
 data*
-aireview.md
 .kilo/
 runs/
 
 .env
 runs_summary.csv
+AGENTS.md
+graphify-out*
+.graphifyignore

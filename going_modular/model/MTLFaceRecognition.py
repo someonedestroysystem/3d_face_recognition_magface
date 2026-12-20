@@ -90,6 +90,41 @@ class MTLFaceRecognition(torch.nn.Module):
                     x_id_logits, x_id_norm
                 )
         return logits
+
+    def forward_eval(self, x):
+        (
+            (x_spectacles, x_non_spectacles),
+            (x_facial_hair, x_non_facial_hair),
+            (x_emotion, x_non_emotion),
+            (x_pose, x_non_pose),
+            (x_gender, x_id)
+        ) = self.backbone(x)
+
+        x_spectacles = self.spectacles_head(x_spectacles)
+        x_da_spectacles = self.da_spectacles_head(self.grl_spectacles(x_non_spectacles))
+        x_facial_hair = self.facial_hair_head(x_facial_hair)
+        x_da_facial_hair = self.da_facial_hair_head(self.grl_facial_hair(x_non_facial_hair))
+        x_pose = self.pose_head(x_pose)
+        x_da_pose = self.da_pose_head(self.grl_pose(x_non_pose))
+        x_emotion = self.emotion_head(x_emotion)
+        x_da_emotion = self.da_emotion_head(self.grl_emotion(x_non_emotion))
+        x_gender = self.gender_head(x_gender)
+        x_da_gender = self.da_gender_head(self.grl_gender(x_id))
+
+        x_id_embedding = self.id_head.id_embedding(x_id)
+        x_id_logits, x_id_norm = self.id_head.maglinear(x_id_embedding)
+
+        logits = (
+            (x_spectacles, x_da_spectacles),
+            (x_facial_hair, x_da_facial_hair),
+            (x_pose, x_da_pose),
+            (x_emotion, x_da_emotion),
+            (x_gender, x_da_gender),
+            x_id_logits,
+            x_id_norm,
+        )
+        result = (x_id_embedding, x_gender, x_pose, x_emotion, x_facial_hair, x_spectacles)
+        return logits, result
     
     
     # Trả về embedding ID đã chuẩn hóa L2 (dùng cho centroid metrics)
@@ -145,7 +180,3 @@ class MTLFaceRecognition(torch.nn.Module):
         x_id = self.id_head.id_embedding(x_id)
         
         return x_spectacles, x_facial_hair, x_pose, x_emotion, x_gender, x_id
-
-    def get_embedding_l2_norm(self, x):
-        embeddings = self.get_embedding(x)
-        return [torch.nn.functional.normalize(embedding, p=2, dim=1) for embedding in embeddings]

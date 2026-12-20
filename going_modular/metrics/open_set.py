@@ -12,25 +12,52 @@ Gallery được gộp theo identity: mỗi ID là trung bình các embedding L2
 import numpy as np
 import torch
 
+from ..utils.gpu import (
+    all_gather_objects,
+    all_gather_padded_tensor,
+    get_rank,
+    is_distributed,
+)
 from .stat_utils import (
     bootstrap_ci,
     compute_auc,
     compute_eer,
     far_key,
+    fit_gpd_tail,
+    l2_normalize as _l2_normalize,
     tar_at_far,
+    to_numpy as _to_numpy,
 )
 
 DEFAULT_FAR_TARGETS = (1e-2, 1e-3, 1e-4)
 
 
-def _to_numpy(x):
-    if torch.is_tensor(x):
-        return x.detach().cpu().numpy()
-    return np.asarray(x)
+def split_open_set_data(data):
+    """Tách dữ liệu embedding của test_set theo cột `subset` thành probe/gallery."""
+    subset = data.get("subset")
+    if subset is None:
+        raise ValueError(
+            "Cần cột 'subset' (probe/gallery) trong test_set.csv để đánh giá open-set"
+        )
 
+    subset = np.asarray(subset).astype(str)
+    ids = np.asarray(data["ids"])
+    embeddings = np.asarray(data["embeddings"])
+    sessions = data.get("sessions")
+    sessions = None if sessions is None else np.asarray(sessions)
 
-def _l2_normalize(x, eps=1e-12):
-    return x / (np.linalg.norm(x, axis=1, keepdims=True) + eps)
+    output = {}
+    for name in ("probe", "gallery"):
+        mask = subset == name
+        if not np.any(mask):
+            raise ValueError(f"Không có mẫu subset={name!r} trong test_set.csv")
+        output[name] = {
+            "ids": ids[mask],
+            "embeddings": embeddings[mask],
+            "subset": subset[mask],
+            "sessions": None if sessions is None else sessions[mask],
+        }
+    return output["probe"], output["gallery"]
 
 
 @torch.no_grad()
@@ -47,7 +74,7 @@ def gather_embeddings(dataloader, model, device):
 
     for batch in dataloader:
         images = batch[0] if isinstance(batch, (list, tuple)) else batch
-        images = images.to(device)
+        images = images.to(device, non_blocking=True)
 
         if hasattr(model, "get_id_embedding_l2_norm"):
             emb = model.get_id_embedding_l2_norm(images)
@@ -58,19 +85,87 @@ def gather_embeddings(dataloader, model, device):
 
         embeddings.append(emb.detach().cpu().numpy())
 
-    embeddings = np.concatenate(embeddings, axis=0).astype(np.float64)
-    embeddings = _l2_normalize(embeddings)
+    local_emb = (
+        np.concatenate(embeddings, axis=0).astype(np.float64)
+        if embeddings
+        else np.empty((0, 0), dtype=np.float64)
+    )
 
     df = getattr(dataloader.dataset, "df", None)
-    if df is None or len(df) != len(embeddings):
-        raise ValueError(
-            "Không lấy được id theo đúng thứ tự: dataset cần có thuộc tính .df "
-            "và dataloader phải shuffle=False"
-        )
+    if df is None:
+        raise ValueError("Không lấy được id: dataset cần có thuộc tính .df")
 
-    ids = df["id"].astype(str).to_numpy()
-    subset = df["subset"].astype(str).to_numpy() if "subset" in df.columns else None
-    sessions = df["session"].astype(str).to_numpy() if "session" in df.columns else None
+    if not is_distributed():
+        if len(df) != len(local_emb):
+            raise ValueError(
+                "Không lấy được id theo đúng thứ tự: dataset cần có thuộc tính .df "
+                "và dataloader phải shuffle=False"
+            )
+        embeddings = _l2_normalize(local_emb)
+        ids = df["id"].astype(str).to_numpy()
+        subset = df["subset"].astype(str).to_numpy() if "subset" in df.columns else None
+        sessions = df["session"].astype(str).to_numpy() if "session" in df.columns else None
+        return {
+            "ids": ids,
+            "embeddings": embeddings,
+            "subset": subset,
+            "sessions": sessions,
+        }
+
+    sampler = getattr(dataloader, "sampler", None)
+    if hasattr(sampler, "start") and hasattr(sampler, "length"):
+        local_df = df.iloc[sampler.start : sampler.start + sampler.length]
+    elif len(df) == len(local_emb):
+        local_df = df
+    else:
+        raise ValueError(
+            "gather_embeddings distributed cần sampler có start/length "
+            "hoặc dataloader chưa bị shard"
+        )
+    if len(local_df) != len(local_emb):
+        raise ValueError(
+            f"Số embedding local ({len(local_emb)}) != số dòng df local ({len(local_df)})"
+        )
+    payload = {
+        "n": len(local_emb),
+        "ids": local_df["id"].astype(str).to_numpy(),
+        "subset": local_df["subset"].astype(str).to_numpy()
+        if "subset" in local_df.columns
+        else None,
+        "sessions": local_df["session"].astype(str).to_numpy()
+        if "session" in local_df.columns
+        else None,
+    }
+    gathered_meta = all_gather_objects(payload)
+    gathered_emb = all_gather_padded_tensor(
+        torch.from_numpy(local_emb.astype(np.float32))
+    )
+    active_idx = [r for r, p in enumerate(gathered_meta) if p.get("n", 0) > 0]
+    if active_idx:
+        embeddings = np.concatenate(
+            [
+                gathered_emb[r].detach().cpu().numpy().astype(np.float64)
+                for r in active_idx
+            ],
+            axis=0,
+        )
+        embeddings = _l2_normalize(embeddings)
+        ids = np.concatenate([gathered_meta[r]["ids"] for r in active_idx], axis=0)
+        subset = (
+            np.concatenate([gathered_meta[r]["subset"] for r in active_idx], axis=0)
+            if all(gathered_meta[r]["subset"] is not None for r in active_idx)
+            else None
+        )
+        sessions = (
+            np.concatenate([gathered_meta[r]["sessions"] for r in active_idx], axis=0)
+            if all(gathered_meta[r]["sessions"] is not None for r in active_idx)
+            else None
+        )
+    else:
+        embeddings = np.empty((0, 0), dtype=np.float64)
+        ids = np.empty(0, dtype=str)
+        subset = None
+        sessions = None
 
     return {
         "ids": ids,
@@ -166,8 +261,9 @@ def _verification(probe_emb, probe_ids, tpl_ids, tpl_emb, far_targets, use_evt=T
         "eer": float(eer),
         "verification_auc": float(auc),
     }
+    evt_fit = fit_gpd_tail(impostor) if use_evt else None
     for far in far_targets:
-        tar, _, _ = tar_at_far(genuine, impostor, far, use_evt=use_evt)
+        tar, _, _ = tar_at_far(genuine, impostor, far, use_evt=use_evt, evt=evt_fit)
         out[far_key(far)] = float(tar)
     return out
 
@@ -196,9 +292,10 @@ def _dir_at_far(probe_emb, probe_ids, tpl_ids, tpl_emb, far_targets, use_evt=Tru
         return out
 
     dummy_genuine = np.array([1.0], dtype=np.float64)
+    evt_fit = fit_gpd_tail(impostor) if use_evt else None
     for far in far_targets:
         _, threshold, _ = tar_at_far(
-            dummy_genuine, impostor, far, use_evt=use_evt
+            dummy_genuine, impostor, far, use_evt=use_evt, evt=evt_fit
         )
         correct = (top_ids == probe_ids) & (top_scores >= threshold)
         dir_value = float(np.sum(correct & known_mask) / n_known)
@@ -296,17 +393,30 @@ def compute_open_set_metrics(
 
 def evaluate_open_set(
     model,
-    probe_dataloader,
-    gallery_dataloader,
-    device,
+    probe_dataloader=None,
+    gallery_dataloader=None,
+    device=None,
     far_targets=DEFAULT_FAR_TARGETS,
     n_boot=1000,
     seed=42,
     use_evt=True,
+    test_dataloader=None,
 ):
-    """Wrapper: gather embedding từ 2 dataloader rồi tính metric."""
-    probe_data = gather_embeddings(probe_dataloader, model, device)
-    gallery_data = gather_embeddings(gallery_dataloader, model, device)
+    """Wrapper: gather embedding rồi tính metric.
+
+    Mặc định dùng `test_dataloader` (shuffle=False) và tách probe/gallery theo
+    cột `subset` của test_set.csv. Vẫn hỗ trợ truyền riêng probe/gallery loader.
+    """
+    if test_dataloader is not None:
+        data = gather_embeddings(test_dataloader, model, device)
+        probe_data, gallery_data = split_open_set_data(data)
+    elif probe_dataloader is not None and gallery_dataloader is not None:
+        probe_data = gather_embeddings(probe_dataloader, model, device)
+        gallery_data = gather_embeddings(gallery_dataloader, model, device)
+    else:
+        raise ValueError(
+            "Cần truyền test_dataloader hoặc cả probe_dataloader và gallery_dataloader"
+        )
     return compute_open_set_metrics(
         probe_data,
         gallery_data,
@@ -334,13 +444,19 @@ def load_model_checkpoint(model, checkpoint_path, device="cpu"):
 def evaluate_checkpoint(
     model,
     checkpoint_path,
-    probe_dataloader,
-    gallery_dataloader,
+    probe_dataloader=None,
+    gallery_dataloader=None,
     device="cpu",
+    test_dataloader=None,
     **kwargs,
 ):
     """Load checkpoint rồi đánh giá open-set (dùng cho model đã train sẵn)."""
     model = load_model_checkpoint(model, checkpoint_path, device)
     return evaluate_open_set(
-        model, probe_dataloader, gallery_dataloader, device, **kwargs
+        model,
+        probe_dataloader=probe_dataloader,
+        gallery_dataloader=gallery_dataloader,
+        device=device,
+        test_dataloader=test_dataloader,
+        **kwargs,
     )

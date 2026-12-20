@@ -12,6 +12,16 @@ from sklearn.metrics import roc_auc_score, roc_curve
 from scipy.stats import genpareto
 
 
+def to_numpy(x):
+    if hasattr(x, "detach"):
+        return x.detach().cpu().numpy()
+    return np.asarray(x)
+
+
+def l2_normalize(x, eps=1e-12):
+    return x / (np.linalg.norm(x, axis=1, keepdims=True) + eps)
+
+
 def as_1d_float(x):
     return np.asarray(x, dtype=np.float64).ravel()
 
@@ -139,7 +149,7 @@ def evt_threshold_at_far(far, evt):
     return float(evt["u"] + x)
 
 
-def tar_at_far(genuine, impostor, far, use_evt=True, tail_quantile=0.9):
+def tar_at_far(genuine, impostor, far, use_evt=True, tail_quantile=0.9, evt=None):
     """TAR tại FAR mục tiêu. Trả về (tar, threshold, used_evt)."""
     g = as_1d_float(genuine)
     i = as_1d_float(impostor)
@@ -150,7 +160,8 @@ def tar_at_far(genuine, impostor, far, use_evt=True, tail_quantile=0.9):
     used_evt = False
 
     if use_evt:
-        evt = fit_gpd_tail(i, tail_quantile=tail_quantile)
+        if evt is None:
+            evt = fit_gpd_tail(i, tail_quantile=tail_quantile)
         threshold = evt_threshold_at_far(far, evt)
         used_evt = threshold is not None
 
@@ -162,28 +173,42 @@ def tar_at_far(genuine, impostor, far, use_evt=True, tail_quantile=0.9):
     return tar, float(threshold), used_evt
 
 
-def bootstrap_ci(group_ids, stat_fn, n_boot=1000, ci=0.95, seed=42):
+def bootstrap_ci(group_ids, stat_fn, n_boot=1000, ci=0.95, seed=42, distributed=None):
     """Cluster bootstrap: resample identity (group) có hoàn lại.
 
     stat_fn(indices) -> dict[str, float] chỉ chứa các scalar cần lấy CI.
+    Khi chạy DDP, các lần resample được chia đều cho các rank nhưng chuỗi RNG
+    và kết quả CI không phụ thuộc số rank.
     """
+    from ..utils.gpu import all_gather_objects, get_rank, get_world_size, is_distributed
+
     group_ids = np.asarray(group_ids)
     unique = np.unique(group_ids)
     if n_boot <= 0 or len(unique) < 2:
         return {}
 
+    use_dist = is_distributed() if distributed is None else bool(distributed and is_distributed())
+    rank = get_rank() if use_dist else 0
+    world_size = get_world_size() if use_dist else 1
+
     rng = np.random.default_rng(seed)
     results = []
 
-    for _ in range(n_boot):
+    for i in range(n_boot):
         sampled = rng.choice(unique, size=len(unique), replace=True)
         idx = np.concatenate([np.flatnonzero(group_ids == g) for g in sampled])
+        if use_dist and (i % world_size != rank):
+            continue
         try:
             out = stat_fn(idx)
         except Exception:
             continue
         if out is not None:
             results.append(out)
+
+    if use_dist:
+        gathered = all_gather_objects(results)
+        results = [out for chunk in gathered for out in chunk]
 
     if not results:
         return {}

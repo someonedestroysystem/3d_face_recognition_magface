@@ -1,13 +1,13 @@
-environment: local
+environment: server
 run_dir: runs/photometric_db_new
 gdrive_dir: gdrive:runs/photometric_db_new
 
 CONFIGURATION:
   dataset_dir: Photometric_DB_New
   type: albedo
-  backbone: miresnet18
+  backbone: convnextv2_tiny
   use_sampler: false
-  epochs: 159
+  epochs: 99
   num_workers: 4
   batch_size: 64
   image_size: 112

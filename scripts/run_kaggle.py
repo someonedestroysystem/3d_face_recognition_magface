@@ -291,6 +291,7 @@ def main():
         run_base = str(cfg.get("run_dir", "runs"))
         gdrive_dir = str(cfg.get("gdrive_dir", "gdrive:runs")).rstrip("/")
         data_ds = os.environ.get("KAGGLE_DATA_DATASET", "sullyvan2002/photometric-db-new")
+        cache_ds = os.environ.get("KAGGLE_CACHE_DATASET", "").strip()
         slug = f"fr-{experiment}".lower().replace("_", "-")[:50]
 
         def record_status(status):
@@ -432,7 +433,11 @@ print("Uploaded to", dest)
                     "is_private": True,
                     "enable_gpu": True,
                     "enable_internet": True,
-                    "dataset_sources": [f"{user}/fr-code", data_ds],
+                    "dataset_sources": [
+                        src
+                        for src in [f"{user}/fr-code", data_ds, cache_ds]
+                        if src
+                    ],
                     "competition_sources": [],
                     "kernel_sources": [],
                 },

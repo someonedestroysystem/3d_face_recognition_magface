@@ -1,6 +1,6 @@
 import torch
 
-from .focalloss.FocalLoss import FocalLoss
+from .task_losses import build_focal_task_losses
 from .WeightClassMagLoss import WeightClassMagLoss
 
 # Đặt seed toàn cục
@@ -13,22 +13,13 @@ class MultiTaskLoss(torch.nn.Module):
         super(MultiTaskLoss, self).__init__()
         
         self.id_loss = WeightClassMagLoss(metadata_path)
-        # 0: female (235), 1: male (2579)
-        self.gender_loss = FocalLoss(alpha_weights={0:0.916, 1:0.084}, gamma_weights={0:2, 1:0}, num_classes=2)
-        # 0: không đeo kính (2026), 1: đeo kính (788)
-        self.spectacles_loss = FocalLoss(alpha_weights={0: 0.28, 1: 0.72}, gamma_weights={0:0, 1:1}, num_classes=2)
-        # 0: không râu (1965), 1: có râu (849)
-        self.facial_hair_loss = FocalLoss(alpha_weights={0:0.3, 1:0.7}, gamma_weights={0:0, 1:1}, num_classes=2)
-        # Pose chỉ còn 2 lớp sau khi loại Pose=2:
-        # 0: nhìn trực diện (2334), 1: nhìn nghiêng (300)
-        # alpha = inverse-frequency normalized
-        self.pose_loss = FocalLoss(
-            alpha_weights={0: 0.114, 1: 0.886},
-            gamma_weights={0: 2, 1: 2},
-            num_classes=2,
-        )
-        # 0: nhìn trực diện (2162), 1: các cảm xúc khác (652)
-        self.emotion_loss = FocalLoss(alpha_weights={0:0.232, 1:0.768}, gamma_weights={0:0, 1:1}, num_classes=2)
+        (
+            self.gender_loss,
+            self.spectacles_loss,
+            self.facial_hair_loss,
+            self.pose_loss,
+            self.emotion_loss,
+        ) = build_focal_task_losses()
         
         # hyper parameter
         self.spectacles_weight = loss_weight['loss_spectacles_weight']
